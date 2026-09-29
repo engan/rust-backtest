@@ -213,9 +213,9 @@
               <FieldTooltip label="ATR threshold units" text="Uses either an absolute price distance or a percentage of price for the Fashionably Late ATR threshold." />
             </div>
             <div class="research-field">
-              <label :for="activeParams.atr_threshold_percent ? 'atr_percent' : 'fl_atr'"
-                >ATR threshold</label
-              >
+              <label :for="activeParams.atr_threshold_percent ? 'atr_percent' : 'fl_atr'">
+                {{ activeParams.atr_threshold_percent ? 'ATR threshold (%)' : 'ATR threshold' }}
+              </label>
               <input
                 v-if="isImproved && activeParams.atr_threshold_percent"
                 id="atr_percent"
