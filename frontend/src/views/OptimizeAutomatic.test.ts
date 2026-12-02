@@ -61,13 +61,13 @@ beforeEach(() => {
         calibration: { start_timestamp: request.klines[request.klines.length - request.plan.calibration_bars].timestamp,
           end_timestamp: request.klines.at(-1).timestamp, bars: request.plan.calibration_bars, training_summary: { net_profit: 100, total_trades: 12 } },
         incumbent: request.plan.incumbent ? { parameters: request.plan.incumbent, compounded_out_of_sample_net_profit: 600,
-          total_validation_trades: 40, profitable_windows: 2, worst_validation_drawdown_percent: 10 } : undefined,
+          total_validation_trades: 40, profitable_windows: 2, worst_validation_drawdown_percent: 10, compounded_close_drawdown_percent: 12, windows: Array.from({length: 4}, () => ({pnl_total: 150})) } : undefined,
         optimization: { evaluations: [{ candidate_index: 0, parameters: request.parameterGrid.base, rejection_reasons: [], summary: { net_profit: result.pnl, total_trades: 50, max_drawdown_percent: result.dd, profit_factor: 1.5 } }] },
-        final_selection: { seed_candidate_index: 0, selected_parameters: request.parameterGrid.base, summary: { net_profit: result.pnl, total_trades: 50, max_drawdown_percent: result.dd, profit_factor: 1.5 }, evaluated_candidates: 40, neighborhood: { evaluated: 5, accepted: 5, profitable: 4, median_net_profit: 200 } },
+        final_selection: { seed_candidate_index: 0, selected_parameters: request.parameterGrid.base, summary: { net_profit: result.pnl, total_trades: 50, max_drawdown_percent: result.dd, profit_factor: 1.5 }, evaluated_candidates: 40, confirmation: { finalists: 20, discovery_bars: 320, period_returns_percent: [1,2] }, neighborhood: { evaluated: 5, accepted: 5, profitable: 4, median_net_profit: 200 } },
         walk_forward: {
           compounded_out_of_sample_net_profit: result.pnl,
           total_validation_trades: result.trades,
-          worst_validation_drawdown_percent: result.dd,
+          worst_validation_drawdown_percent: result.dd, compounded_close_drawdown_percent: result.dd,
           profitable_windows: result.wins,
           windows: [0, 1, 2, 3].map((window_index) => ({ window_index, selected_candidate_index: 0, validation_summary: { pnl_total: result.pnl / 4, total_trades: result.trades / 4 }, validation_closed_trade_pnls: Array.from({ length: Math.floor(result.trades / 4) }, () => result.pnl / result.trades) })),
         },
@@ -95,11 +95,12 @@ describe('one-click automatic optimization', () => {
       .toEqual(['RiskBased', 'FixedPercent', 'TrailingPercent', 'Combined'])
     expect(requests.every((request) => request.klines === requests[0].klines && request.config.commission_percent === 0.05)).toBe(true)
     expect(requests[0].klines).toHaveLength(1640)
-    expect(mocks.createResearchJob.mock.calls[4]?.[0].klines).toHaveLength(360)
+    expect(mocks.createResearchJob.mock.calls[4]?.[0].klines).toHaveLength(2000)
+    expect(mocks.createResearchJob.mock.calls[4]?.[0].plan.first_trade_bar).toBe(1640)
     expect(mocks.createMonteCarloJob).toHaveBeenCalledOnce()
     expect(mocks.createMonteCarloJob.mock.calls[0]?.[0].sourceResearchJobId).toBe('research-FixedPercent')
     expect(mocks.createMonteCarloJob.mock.calls[0]?.[0].fixedCandidateScope).toBe('research_period')
-    expect(wrapper.get('[aria-label="Research assessment"]').text()).toContain('Final period did not confirm the setup')
+    expect(wrapper.get('[aria-label="Research assessment"]').text()).toContain('Keep existing setup')
     expect(mocks.createResearchJob.mock.calls[0]?.[0].parameterGrid.axes).toContainEqual({ parameter: 'enable_dmi_filter', values: [false, true] })
     expect(mocks.createMonteCarloJob.mock.calls[0]?.[0].holdoutEvidence)
       .toMatchObject({ jobId: 'holdout', trades: 4, pnl: -200 })
@@ -134,7 +135,32 @@ describe('one-click automatic optimization', () => {
     restored.unmount()
   })
 
-  it('explains a too-short validation window before submitting any jobs', async () => {
+  it.each([
+    [36, 'New setup performed better within your risk limits'],
+    [8, 'Insufficient evidence'],
+  ])('uses the final sample of %i trades in its verdict', async (trades, verdict) => {
+    const normal = mocks.getResearchReport.getMockImplementation()!
+    mocks.getResearchReport.mockImplementation(async (id) => {
+      if (id !== 'holdout') return normal(id)
+      return { report: { optimization: { evaluations: [
+        { candidate_index: 0, summary: { net_profit: 700, total_trades: trades, max_drawdown_percent: 5 } },
+        { candidate_index: 1, summary: { net_profit: 200, total_trades: 35 } },
+      ] } } }
+    })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/optimize', component: OptimizeView }] })
+    await router.push('/optimize')
+    await router.isReady()
+    const wrapper = mount(OptimizeView, { global: { plugins: [router], stubs: { FieldTooltip: true } } })
+    await wrapper.get('#train-days').setValue('20')
+    await wrapper.get('#validate-days').setValue('15')
+    await wrapper.get('#step-days').setValue('15')
+    await wrapper.get('.research-column:nth-child(2) button.research-primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="Research assessment"]').text()).toContain(verdict)
+    wrapper.unmount()
+  })
+
+  it('uses pre-window indicator history for short validation periods', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/optimize', component: OptimizeView }] })
     await router.push('/optimize')
     await router.isReady()
@@ -145,8 +171,8 @@ describe('one-click automatic optimization', () => {
     await wrapper.get('.research-column:nth-child(2) button.research-primary').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('must exceed the largest refined-candidate warmup')
-    expect(mocks.createResearchJob).not.toHaveBeenCalled()
+    expect(mocks.createResearchJob.mock.calls[0]?.[0].plan.walk_forward.validation_bars).toBe(24)
+    expect(mocks.createResearchJob.mock.calls[4]?.[0].plan.first_trade_bar).toBe(1976)
     wrapper.unmount()
   })
 

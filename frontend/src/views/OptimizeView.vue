@@ -36,9 +36,10 @@ type CandidateRow = {
 
 type OptimizationReport = {
   calibration?: { start_timestamp: number; end_timestamp: number; bars: number; training_summary: { net_profit?: number; total_trades?: number } }
-  incumbent?: { parameters: { strategy: string; params: Record<string, unknown> }; compounded_out_of_sample_net_profit: number; total_validation_trades: number; profitable_windows: number; worst_validation_drawdown_percent: number }
+  incumbent?: { parameters: { strategy: string; params: Record<string, unknown> }; compounded_out_of_sample_net_profit: number; total_validation_trades: number; profitable_windows: number; worst_validation_drawdown_percent: number; compounded_close_drawdown_percent?: number; windows?: Array<{ pnl_total: number }> }
 
   final_selection?: {
+    confirmation?: { finalists: number; discovery_bars: number; period_returns_percent: number[] }
     seed_candidate_index?: number
     selected_parameters?: { params?: Record<string, unknown> } & Record<string, unknown>
     summary?: { net_profit?: number; max_drawdown_percent?: number; profit_factor?: number; total_trades?: number }
@@ -62,6 +63,7 @@ type OptimizationReport = {
     total_validation_trades?: number
     compounded_out_of_sample_net_profit?: number
     profitable_windows?: number
+    compounded_close_drawdown_percent?: number
     worst_validation_drawdown_percent?: number
     windows?: Array<{
       window_index?: number
@@ -84,6 +86,7 @@ type ResearchEnvelope = {
   job?: { id?: string; createdAt?: string }
   reproducibility?: {
     dataset?: { symbol?: string; timeframe?: string; endBeforeUtc?: string | null; requestedBars?: number }
+    evaluatedCandidates?: number
     fingerprint?: { bars?: number }
     parameterGrid?: {
       base?: { strategy?: string; params?: Record<string, unknown> }
@@ -152,7 +155,7 @@ const openCandidateInBacktest = (next = false) => {
 const autoWorkflowStage = ref('Ready')
 const baseSettingsSource = ref('Optimize defaults')
 const researchMode = ref<'automatic' | 'manual'>('automatic')
-type AutoFamilyRun = { method: AutoStopMethod; candidateCount: number; status: 'queued' | 'running' | 'completed' | 'failed'; evidence?: AutoFamilyEvidence; envelope?: ResearchEnvelope; error?: string }
+type AutoFamilyRun = { method: AutoStopMethod; candidateCount: number; status: 'queued' | 'running' | 'completed' | 'insufficient' | 'failed'; evidence?: AutoFamilyEvidence; envelope?: ResearchEnvelope; error?: string }
 const autoFamilies = ref<AutoFamilyRun[]>([])
 const selectedAutoMethod = ref<AutoStopMethod | null>(null)
 const rankedAutoFamilies = computed(() => {
@@ -163,18 +166,34 @@ const rankedAutoFamilies = computed(() => {
 const outcome = computed(() => {
   if (isRunning.value) return { title: 'Research in progress', detail: 'The final assessment appears after the independent checks. Intermediate rankings are not a recommendation.' }
   if (!autoFamilies.value.length) return null
-  if (autoFamilies.value.some(f => f.status !== 'completed')) return { title: 'Research incomplete', detail: 'One or more methods did not complete. Review the run message before comparing setups.' }
-  if (!rankedAutoFamilies.value.some(f => f.evidence.eligible)) return { title: 'No setup passed the evidence checks', detail: 'Do not interpret the highest historical return as an approved replacement. Inspect trade counts and validation results below.' }
+  const insufficient = (detail: string) => ({ title: 'Insufficient evidence', detail })
+  const keep = (detail: string) => ({ title: 'Keep existing setup', detail })
+  if (autoFamilies.value.some(f => f.status !== 'completed' && f.status !== 'insufficient')) return insufficient('The comparison is incomplete. See the individual method results below.')
+  const leader = recommendedAutoFamily.value
+  if (!leader) {
+    const first = rankedAutoFamilies.value[0]
+    return insufficient(first
+      ? `No method passed all walk-forward checks. ${autoMethodLabel(first.method)}: ${first.evidence.reason}.`
+      : 'No method produced enough training evidence. See the individual results below.')
+  }
+  const report = leader.envelope?.report
+  const baseline = report?.incumbent
+  if (!report?.final_selection?.confirmation || !baseline?.windows || leader.evidence.compoundedCloseDrawdown == null) return insufficient('Run a new comparison to measure continuous drawdown and compare matching validation periods.')
+  const windows = report.walk_forward?.windows ?? []
+  if (!windows.length || windows.length !== baseline.windows.length || windows.some((w, i) => !Number.isFinite(w.validation_summary?.pnl_total) || !Number.isFinite(baseline.windows?.[i]?.pnl_total))) return insufficient('A complete set of matching validation periods is required to compare the two setups.')
+  const wins = windows.filter((w, i) => (w.validation_summary?.pnl_total ?? 0) > (baseline.windows?.[i]?.pnl_total ?? Infinity)).length
+  const comparison = `${autoMethodLabel(leader.method)} beat the existing setup in ${wins}/${windows.length} windows. Walk-forward P&L was ${number(leader.evidence.oosPnl)} versus ${number(baseline.compounded_out_of_sample_net_profit)} USDT. Drawdown on the combined equity curve was ${number(leader.evidence.compoundedCloseDrawdown, 1)}%.`
+  if (leader.evidence.oosPnl <= baseline.compounded_out_of_sample_net_profit || wins <= windows.length / 2) return keep(comparison)
   const h = autoHoldout.value
-  if (!h) return { title: 'Final validation incomplete', detail: 'A promising walk-forward result alone does not complete this assessment.' }
-  if (h.pnl <= 0) return { title: 'Final period did not confirm the setup', detail: 'The selected setup lost money in the untouched final period. Monte Carlo does not override this result.' }
-  if (h.trades < 30) return { title: 'Not enough final-period evidence', detail: `The final period contains only ${h.trades} trades. Keep the result for observation; replacement is not established.` }
-  if (h.drawdown > (autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown)) return { title: 'Final-period risk needs review', detail: 'Drawdown exceeded the selected validation threshold.' }
-  return { title: 'Promising setup for further observation', detail: 'Walk-forward and final-period checks are positive. Compare risk, neighboring settings and the existing setup below. The separately recalibrated latest setup has no later validation yet.' }
+  if (!h || h.incumbentPnl == null || h.incumbentTrades == null) return insufficient(`${comparison} The final comparison is missing.`)
+  if (h.pnl <= 0 || h.pnl <= h.incumbentPnl || h.drawdown > (autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown)) return keep(`${comparison} Final-period P&L was ${number(h.pnl)} versus ${number(h.incumbentPnl)} USDT, with ${number(h.drawdown, 1)}% drawdown.`)
+  if (h.trades < 30 || !autoMonte.value) return insufficient(`${comparison} The final period has ${h.trades} closed trades. The assessment requires 30 and a completed Monte Carlo stress test.`)
+  if (autoMonte.value.lossProbability >= 0.5 || autoMonte.value.p95Drawdown > (autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown)) return keep(`${comparison} Simulated loss frequency was ${number(autoMonte.value.lossProbability * 100, 1)}%, with ${number(autoMonte.value.p95Drawdown, 1)}% drawdown at the 95th percentile.`)
+  return { title: 'New setup performed better within your risk limits', detail: `${comparison} Final-period P&L was ${number(h.pnl)} versus ${number(h.incumbentPnl)} USDT. This verdict applies to the tested setup.` }
 })
 const recommendedAutoFamily = computed(() => rankedAutoFamilies.value.find((family) => family.evidence.eligible) ?? null)
 const autoCandidateTotal = computed(() => {
-  try { return createAutoFamilyGrids(setup.strategy, baseParams.value).reduce((sum, family) => sum + family.candidateCount, 0) }
+  try { return createAutoFamilyGrids(setup.strategy, baseParams.value, setup.searchBudget).reduce((sum, family) => sum + family.candidateCount, 0) }
   catch { return 0 }
 })
 
@@ -185,6 +204,7 @@ const setup = reactive({
   dataset: 15095,
   endBefore: '',
   maxCandidates: 100000,
+  searchBudget: 20000,
 })
 
 const autoMarket = ref<(typeof setup & { actualHistory?: string; assessmentMaxDrawdown?: number }) | null>(null)
@@ -431,8 +451,8 @@ const applyReport = (value: unknown, label: string) => {
         kind: 'optimization',
         status: 'completed',
         stage: 'complete',
-        completed: evaluations.length,
-        total: evaluations.length,
+        completed: definition?.evaluatedCandidates ?? evaluations.length,
+        total: definition?.evaluatedCandidates ?? evaluations.length,
         percent: 100,
         message: 'Loaded saved research report',
         createdAt: envelope.job.createdAt ?? '',
@@ -701,7 +721,7 @@ const runAutomaticResearch = async () => {
     return
   }
   let grids
-  try { grids = createAutoFamilyGrids(setup.strategy, baseParams.value) }
+  try { grids = createAutoFamilyGrids(setup.strategy, baseParams.value, setup.searchBudget) }
   catch (error) { reportMessage.value = error instanceof Error ? error.message : 'Could not create automatic search ranges.'; return }
   const total = grids.reduce((sum, family) => sum + family.candidateCount, 0)
   if (total > setup.maxCandidates) {
@@ -761,12 +781,8 @@ const runAutomaticResearch = async () => {
       const period = family.parameterGrid.axes.find((axis) => axis.parameter === (currentSetup.strategy === 'EMA / VWAP' ? 'ema_length' : 'sma_slow_period'))
       return Math.max(Number(params.atr_length) || 0, ...((period?.values ?? []).map(Number))) + 1
     }))
-    const refinedWarmup = largestWarmup + Math.max(...AUTO_REFINEMENT.length_offsets) + 4 * (AUTO_REFINEMENT.rounds - 1)
-    if (validateBars <= refinedWarmup) {
-      throw new Error(`Validation and holdout have ${number(validateBars)} candles; they must exceed the largest refined-candidate warmup of ${number(refinedWarmup)} candles.`)
-    }
-    if (trainBars <= largestWarmup) {
-      throw new Error(`The training window has ${number(trainBars)} candles; it must exceed the largest candidate warmup of ${number(largestWarmup)} candles. Increase Train or use a shorter timeframe.`)
+    if (Math.floor(trainBars * 2 / 3) <= largestWarmup) {
+      throw new Error(`Increase Train so the discovery period exceeds the ${number(largestWarmup)}-bar warmup.`)
     }
     const commonRequest = {
       klines: researchKlines,
@@ -808,12 +824,14 @@ const runAutomaticResearch = async () => {
         const envelope = await getResearchReport<ResearchEnvelope>(job.id)
         const walkForward = envelope.report?.walk_forward
         if (!walkForward?.windows?.length) throw new Error('The native report has no complete walk-forward windows.')
-        if (!envelope.report?.calibration || !envelope.report.final_selection?.neighborhood) throw new Error('The Rust research service needs updating. Restart npm run dev to enable recent calibration and neighborhood checks.')
+        if (!envelope.report?.calibration || !envelope.report.final_selection?.confirmation) throw new Error('The Rust research service needs updating. Restart npm run dev to enable recent calibration and neighborhood checks.')
         const evidence = assessAutoFamily(family.method, family.candidateCount, walkForward,
           currentExecution.initialCapital, currentValidation.minimumTrades, currentValidation.maximumDrawdown)
         autoFamilies.value[index] = { method: family.method, candidateCount: family.candidateCount, status: 'completed', evidence, envelope }
       } catch (error) {
-        autoFamilies.value[index] = { method: family.method, candidateCount: family.candidateCount, status: 'failed', error: error instanceof Error ? error.message : 'Research job failed.' }
+        const reason = error instanceof Error ? error.message : 'Research job failed.'
+        const status = reason.includes('Insufficient training evidence') ? 'insufficient' : 'failed'
+        autoFamilies.value[index] = { method: family.method, candidateCount: family.candidateCount, status, error: reason }
       }
       cacheAutoComparison()
     }
@@ -834,9 +852,10 @@ const runAutomaticResearch = async () => {
       reportMessage.value = `Testing ${autoMethodLabel(leader.method)} on the reserved final ${currentValidation.validateDays}-day period…`
       const holdoutJob = await createResearchJob({
         ...commonRequest,
-        klines: holdoutKlines,
+        klines,
         candidates: [selectedParams, incumbent],
         plan: {
+          first_trade_bar: researchKlines.length,
           optimization: { min_trades: 0, max_drawdown_percent: null, min_profit_factor: null, score_metric: { composite: { drawdown_weight: 1, profit_factor_weight: 2 } } },
           walk_forward: null, refinement: null, monte_carlo: null, monte_carlo_top_candidates: 1,
         },
@@ -885,7 +904,9 @@ const runAutomaticResearch = async () => {
         })
         const monteReport = await getResearchReport<{ report?: { monte_carlo?: { source_trades?: number; probability_of_loss?: number; net_profit?: { p05?: number }; max_drawdown_percent?: { p95?: number } } } }>(monteJob.id)
         const monte = monteReport.report?.monte_carlo
-        if (!monte) throw new Error('The Monte Carlo report has no simulation results.')
+        if (!monte || !Number.isFinite(monte.probability_of_loss) || !Number.isFinite(monte.max_drawdown_percent?.p95) || !Number.isFinite(monte.net_profit?.p05) || !monte.source_trades) {
+          throw new Error('The Monte Carlo report is missing trade or risk evidence.')
+        }
         autoMonte.value = {
           jobId: monteJob.id, sourceTrades: monte.source_trades ?? 0,
           p05: monte.net_profit?.p05 ?? 0,
@@ -1232,7 +1253,7 @@ onActivated(() => {
                 type="number"
                 min="0"
               />
-              <FieldTooltip label="Maximum drawdown" :text="researchMode === 'automatic' ? 'Research-period and training candidates must stay below this ceiling; the automatic family comparison also checks worst OOS window drawdown.' : 'Eligibility ceiling for full-dataset ranking and training-window selection. Out-of-sample drawdown is reported without filtering.'" />
+              <FieldTooltip label="Maximum drawdown" :text="researchMode === 'automatic' ? 'The automatic comparison checks the research and training drawdown, the worst validation window and the combined bar-close equity curve against this limit.' : 'Eligibility ceiling for full-dataset ranking and training-window selection. Out-of-sample drawdown is reported without filtering.'" />
             </div>
             <div class="research-field">
               <label for="minimum-pf">{{ researchMode === 'automatic' ? 'Min research-period PF' : 'Min full-period PF' }}</label>
@@ -1254,8 +1275,14 @@ onActivated(() => {
         <section v-if="researchMode === 'automatic'" class="research-card">
           <h2 class="research-card-title">Automatic strategy comparison <small>Four SL/TP methods</small></h2>
           <div class="research-card-body">
-            <p class="research-axis-intro">One run compares four SL/TP methods using broad strategy-specific ranges, independent of your starting exits, then five rounds of training-only refinement. Your Backtest setup is retained as a benchmark. The latest period is reserved for a final check; Monte Carlo follows automatically when there are enough trades.</p>
-            <p class="research-axis-intro">{{ number(autoCandidateTotal) }} broad candidates in total, plus bounded training-only refinements · starting settings from {{ baseSettingsSource }}. Costs, sizing, direction, drawdown and loss-pause rules stay fixed. ADX is compared both on and off; enabled ADX and entry parameters are refined. More candidates take longer; candidate and refinement limits bound the work.</p>
+            <label for="search-budget">Search budget</label>
+            <select id="search-budget" v-model.number="setup.searchBudget" :disabled="isRunning">
+              <option :value="5000">Quick · 5,000 setups</option>
+              <option :value="20000">Standard · 20,000 setups</option>
+              <option :value="80000">Deep · 80,000 setups</option>
+            </select>
+            <p class="research-axis-intro">{{ number(autoCandidateTotal) }} distinct setups across four exit methods. Each training window tests signals, entries and exits together, then checks up to 20 finalists per method on two later parts of the training period.</p>
+            <p class="research-axis-intro">The existing Backtest setup is the benchmark. The comparison uses the same dates, costs and risk profile. The last period is reserved for a final test.</p>
             <div class="research-button-row">
               <button class="research-primary" type="button" :disabled="isRunning || autoCandidateTotal < 1" @click="runAutomaticResearch">
                 {{ isRunning ? 'Running automatic comparison…' : '▶ Find robust setups' }}
@@ -1264,7 +1291,7 @@ onActivated(() => {
             <div v-if="autoFamilies.length" class="auto-family-list">
               <div v-for="family in autoFamilies" :key="family.method" class="auto-family-progress">
                 <span>{{ autoMethodLabel(family.method) }}</span>
-                <span>{{ family.candidateCount }} candidates · {{ family.status }}</span>
+                <span>{{ number(family.candidateCount) }} candidates · {{ family.status }}<template v-if="family.error"> · {{ family.error }}</template></span>
               </div>
             </div>
             <p v-if="isRunning" class="research-axis-intro">Current stage: {{ autoWorkflowStage }}</p>
@@ -1391,15 +1418,16 @@ onActivated(() => {
       <div class="research-column">
         <section v-if="researchMode === 'automatic'" class="research-card">
           <h2 class="research-card-title">Walk-forward comparison <small>Provisional OOS ranking</small></h2>
-          <p class="research-axis-intro auto-ranking-note">Methods that pass the evidence checks come first. Within each group, higher compounded OOS return relative to drawdown ranks first (5% drawdown floor).</p>
+          <p class="research-axis-intro auto-ranking-note">Methods that pass the evidence checks come first. Within each group, ranking uses compounded return and the larger of combined bar-close drawdown and worst intrabar window drawdown (5% floor).</p>
           <div v-if="rankedAutoFamilies.length" class="results-table-wrap">
             <table class="results-table auto-results-table">
-              <thead><tr><th>Method</th><th>OOS P&amp;L</th><th>Trades</th><th>Worst DD</th><th>Positive windows</th><th>Evidence</th></tr></thead>
+              <thead><tr><th>Method</th><th>OOS P&amp;L</th><th>Trades</th><th>OOS curve DD</th><th>Worst window DD</th><th>Positive windows</th><th>Evidence</th></tr></thead>
               <tbody>
                 <tr v-for="family in rankedAutoFamilies" :key="family.method" :class="{ selected: selectedAutoMethod === family.method }" :aria-selected="selectedAutoMethod === family.method" tabindex="0" @click="showAutoFamily(family.method)" @keydown.enter="showAutoFamily(family.method)" @keydown.space.prevent="showAutoFamily(family.method)">
                   <td>{{ autoMethodLabel(family.method) }}</td>
                   <td :class="family.evidence.oosPnl > 0 ? 'metric-positive' : 'metric-negative'">{{ family.evidence.oosPnl > 0 ? '+' : '' }}{{ number(family.evidence.oosPnl) }}</td>
                   <td>{{ family.evidence.oosTrades }}</td>
+                  <td>{{ family.evidence.compoundedCloseDrawdown == null ? '—' : number(family.evidence.compoundedCloseDrawdown, 1) + '%' }}</td>
                   <td>{{ number(family.evidence.worstOosDrawdown, 1) }}%</td>
                   <td>{{ family.evidence.profitableWindows }}/{{ family.evidence.windows }}</td>
                   <td :class="family.evidence.eligible ? 'metric-positive' : 'metric-negative'">{{ family.evidence.eligible ? 'Pass' : 'Review' }}</td>
@@ -1416,7 +1444,7 @@ onActivated(() => {
               Untouched final period · {{ autoMethodLabel(autoHoldout.method) }}: {{ autoHoldout.trades }} trades, {{ autoHoldout.pnl >= 0 ? '+' : '' }}{{ number(autoHoldout.pnl) }} USDT, {{ number(autoHoldout.drawdown, 1) }}% max DD. This result did not choose the method.
             </div>
             <div v-if="activeReport?.report?.incumbent" class="research-inline-notice">
-              Existing Backtest setup on the SAME walk-forward windows: {{ number(activeReport.report.incumbent.compounded_out_of_sample_net_profit) }} USDT · {{ activeReport.report.incumbent.total_validation_trades }} trades · {{ number(activeReport.report.incumbent.worst_validation_drawdown_percent, 1) }}% worst window DD.
+              Existing Backtest setup on the same windows: {{ number(activeReport.report.incumbent.compounded_out_of_sample_net_profit) }} USDT · {{ activeReport.report.incumbent.total_validation_trades }} trades · {{ number(activeReport.report.incumbent.worst_validation_drawdown_percent, 1) }}% worst window DD. <template v-if="activeReport.report.incumbent.compounded_close_drawdown_percent != null">Combined equity curve DD: {{ number(activeReport.report.incumbent.compounded_close_drawdown_percent, 1) }}%.</template>
               This is a retrospective benchmark if you tuned those settings using these dates.
             </div>
             <div v-if="autoHoldout?.incumbentPnl !== undefined" class="research-inline-notice">
@@ -1488,7 +1516,10 @@ onActivated(() => {
           </div>
           <div v-if="activeReport?.report?.walk_forward" class="research-card-body">
             <div v-if="activeReport?.report?.calibration" class="research-inline-notice">Calibration: {{ dateLabel(activeReport.report.calibration.start_timestamp) }} – {{ dateLabel(activeReport.report.calibration.end_timestamp) }}. Ranking values cover the research period, not an untouched test.</div>
-            <div v-if="recommendedAutoSelection?.neighborhood" class="research-inline-notice">Nearby settings on calibration data: {{ recommendedAutoSelection.neighborhood.profitable }}/{{ recommendedAutoSelection.neighborhood.evaluated }} profitable, {{ recommendedAutoSelection.neighborhood.accepted }} pass the training rules; median P&amp;L {{ number(recommendedAutoSelection.neighborhood.median_net_profit) }} USDT. Final selection favors median neighboring training score. This checks local sensitivity in training, not future performance.</div>
+            <div v-if="recommendedAutoSelection?.confirmation" class="research-inline-notice">
+              {{ recommendedAutoSelection.confirmation.finalists }} finalists reached inner confirmation. The selected setup returned {{ recommendedAutoSelection.confirmation.period_returns_percent.map(v => number(v, 2) + '%').join(' and ') }} on the two confirmation periods.
+            </div>
+            <div v-if="recommendedAutoSelection?.neighborhood" class="research-inline-notice">Nearby settings on calibration data: {{ recommendedAutoSelection.neighborhood.profitable }}/{{ recommendedAutoSelection.neighborhood.evaluated }} profitable, {{ recommendedAutoSelection.neighborhood.accepted }} pass the training rules; median P&amp;L {{ number(recommendedAutoSelection.neighborhood.median_net_profit) }} USDT. Selection compares the performance of nearby settings. This checks local sensitivity in training, not future performance.</div>
             <details v-if="parameterDetails.length" class="research-inline-notice parameter-details"><summary>All selected parameters</summary>
               <p>Selected setup compared with the original Backtest setup. Highlighted rows differ. Inactive settings are retained for reproducibility.</p>
               <div class="parameter-scroll"><table><thead><tr><th>Parameter</th><th>Selected</th><th>Original Backtest</th></tr></thead><tbody>

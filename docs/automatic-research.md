@@ -22,28 +22,44 @@ Rust build can take a few minutes; subsequent starts reuse that build.
 ## What one run does
 
 1. Fetch one dataset and reserve its last validation-length period as a final holdout.
-2. Compare all four exit methods. EMA searches broad lengths, every supported price
-   source, VWAP anchor/source and entry mode. SMA searches broad fast/slow periods and
-   entry modes. Every family compares ADX enabled and disabled. Standard exit starting values avoid depending on a hand-tuned starting
-   stop or target. The exact existing setup remains a separate benchmark.
-3. Within each training window, select diverse structures, explore coarse exit values,
-   and run five bounded refinement rounds. Later rounds keep earlier improvements while
-   adjusting signal lengths, exits and relevant entry/filter values. Final beam
-   selection favors the median neighboring training score over a single peak. No validation data
-   chooses these parameters. Costs, sizing, direction, drawdown and loss-pause rules remain inherited; enabled
-   ADX and entry filter values can be refined.
-4. Evaluate each selection on its following validation window. Rank methods on these
-   results; this method comparison is model selection, not a final independent test.
-   Compare the existing setup on exactly the same windows, with the same costs and
-   flat starts. Previously hand-tuned settings are a retrospective benchmark.
+2. Choose Quick (5,000), Standard (20,000, the default) or Deep (80,000).
+   The budget is divided equally among four exit methods. A fixed seed makes
+   smaller searches prefixes of larger ones. Native sampling draws unique
+   active parameter combinations, including signal lengths, price sources,
+   entry modes, ATR or ADX thresholds and the stops and targets of each method.
+   Session and Day have the same UTC anchor on Binance, so Day represents both.
+3. Within every training window, discover candidates on the first two thirds.
+   Tune up to 20 diverse seeds on that same portion. Freeze each tuned center
+   and its neighbors before checking them on two successive equal portions of
+   the remaining data. Rank by the median neighbor's worst confirmation score.
+   Risk and minimum-trade checks also apply. The full research-period table is
+   diagnostic and supplies no candidates to these training selections.
+4. Start each validation period flat, with indicators initialized from earlier
+   bars. Compare the existing setup on the same dates, costs and execution rules.
+   Compound the bar-close equity paths across windows, counting gaps as flat.
+   Both combined bar-close drawdown and worst individual intrabar drawdown
+   must meet the risk limit. Overlapping manual windows have no combined DD.
+   A manually tuned setup is a retrospective benchmark.
 5. Calibrate the selected method on the last training-length slice **before** the
    holdout. Evaluate it and the existing setup on the same holdout. Keep the verdict
    visible even if a subsequent Monte Carlo simulation looks favorable.
+   Both setups use the earlier research bars for indicator history.
 6. If source samples are large enough, run Monte Carlo on walk-forward closed trades
    (primary) and the selected candidate's research-period trades (supplementary).
 7. Finally refit the chosen method on the newest training-length slice, including the
    former holdout. This is a separate **next-period setup**, without later validation.
    It never replaces the earlier candidate or its holdout evidence in the report.
+
+The assessment distinguishes keeping the current setup, a tested improvement
+within the chosen risk limit, and insufficient evidence. A replacement needs
+higher compounded walk-forward P&L, wins against the incumbent in a majority
+of matching windows, and a positive holdout ahead of the incumbent with at
+least 30 closed trades. Monte Carlo must finish with loss frequency below 50%
+and its 95th-percentile drawdown within the selected limit. These are decision
+rules for historical evidence. The latest refit has its own untested status.
+Sampled browser reports retain the ten highest-ranked diagnostic rows, the total
+evaluated, the seed, parameter axes and window evidence. Native CLI reports
+retain the complete diagnostic ranking. Archived comparisons can still be inspected.
 
 ## Inspecting the result
 
@@ -59,8 +75,7 @@ Rust build can take a few minutes; subsequent starts reuse that build.
 - **Inspect latest setup in Backtest** uses the separate latest calibration period.
   Its return is training performance and must not be presented as future validation.
 
-The grid and five-round beam search are bounded heuristics, not an exhaustive search
-of every possible combination or a guarantee of the highest return. Small samples,
+The search samples a bounded part of the supported parameter space. Small samples,
 negative holdout results and unstable neighborhoods should remain visible. Repeating
 search design changes after inspecting holdout data also consumes its independence.
 

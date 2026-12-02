@@ -15,13 +15,13 @@ now run real jobs through the native Rust research server.
    run compares Risk-based, Fixed %, Trailing %, and Combined SL/TP on the same
    downloaded candles and execution assumptions. It reserves the newest
    validation-length period as a final holdout. On the earlier research period,
-   each walk-forward training window first tests a bounded grid of relevant
-   signal, VWAP, and entry choices. Rust then refines the strongest *diverse*
-   seeds around their exit values and nearby periods on those same training
-   candles. Only the selected refined setup runs on the following validation
-   window. ADX, gearing, order size, and safeguards remain at their Backtest
-   values; enabled ADX and ATR entry thresholds receive a small local refinement.
-   This process does not assume the Backtest SL/TP method is the winner.
+   each training window uses its first two thirds for broad sampling and local tuning.
+   The four methods share a 5,000, 20,000 or 80,000 setup budget. Signal settings,
+   active entry filters and exits vary jointly. Up to 20 diverse finalists and
+   their neighbors are checked on two later periods inside training. The selected
+   setup and the existing setup then trade the following validation window from
+   flat with warmed indicators. Gearing, size, execution costs and account loss
+   limits follow Backtest.
    **Manual search** remains available for choosing exact ranges and varying
    other applicable settings. Expand **Base strategy settings** there to inspect
    every carried strategy parameter.
@@ -35,7 +35,7 @@ now run real jobs through the native Rust research server.
    hidden settings retain their Backtest values in every candidate.
 2. Let the automatic comparison finish, or run a manual search. The automatic table ranks
    methods by compounded out-of-sample (OOS) equity P&L divided by the larger
-   of their worst OOS drawdown or 5%. A method receives **Pass** only with the
+   of the combined bar-close drawdown, worst individual window drawdown or 5%. A method receives **Pass** only with the
    configured minimum OOS trades, positive OOS P&L, drawdown within the
    configured limit, at least two validation windows, and at least half of
    those windows profitable. Select a method to inspect its detailed report.

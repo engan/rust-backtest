@@ -32,7 +32,7 @@ describe('automatic strategy research', () => {
       .toContain(strategy === 'EMA / VWAP' ? 'ema_length' : 'sma_fast_period')
     expect(families[0]?.parameterGrid.axes.map((axis) => axis.parameter)).not.toContain('fixed_sl_percent')
     expect(families[3]?.parameterGrid.axes.map((axis) => axis.parameter))
-      .not.toContain('trailing_sl_percent')
+      .toContain('trailing_sl_percent')
     if (strategy === 'EMA / VWAP') {
       const axes = families[0]!.parameterGrid.axes
       expect(axes.find((axis) => axis.parameter === 'ema_source')?.values).toContain('HLC3')
@@ -45,9 +45,13 @@ describe('automatic strategy research', () => {
     const families = createAutoFamilyGrids('EMA / VWAP', { ...base, ema_length: 126, trailing_sl_perc: 2.8, fixed_tp_for_trailing_perc: 6.9 })
     expect(families[2]!.parameterGrid.base.params.trailing_sl_perc).toBe(3)
     expect(families[2]!.parameterGrid.base.params.fixed_tp_for_trailing_perc).toBe(6)
-    expect(families[2]!.parameterGrid.axes.find(a => a.parameter === 'ema_length')!.values).toEqual([40, 80, 120, 126, 180, 240])
+    expect(families[2]!.parameterGrid.axes.find(a => a.parameter === 'ema_length')!.values).toEqual(expect.arrayContaining([40, 80, 120, 126, 180, 240]))
     expect(families[2]!.parameterGrid.axes.find(a => a.parameter === 'ema_source')!.values).toEqual(expect.arrayContaining(['Open', 'Close', 'HLC3']))
-    expect(AUTO_REFINEMENT.rounds).toBe(5)
+    expect(families[0]!.parameterGrid.axes.find(a => a.parameter === 'vwap_anchor_period')?.values).not.toContain('Session')
+    expect(AUTO_REFINEMENT.chronological_confirmation).toBe(true)
+    for (const budget of [5000, 20000, 80000]) {
+      expect(createAutoFamilyGrids('EMA / VWAP', base, budget).reduce((n, f) => n + f.candidateCount, 0)).toBe(budget)
+    }
   })
 
   it('does not recommend a high-return family that fails OOS evidence checks', () => {
@@ -59,6 +63,11 @@ describe('automatic strategy research', () => {
       compounded_out_of_sample_net_profit: 1000, total_validation_trades: 45,
       worst_validation_drawdown_percent: 12, profitable_windows: 3, windows: [1, 2, 3, 4],
     }, 10000, 30, 25)
+    const crossed = assessAutoFamily('Combined', 100, {
+      compounded_out_of_sample_net_profit: 400, total_validation_trades: 45, profitable_windows: 3,
+      windows: [1,2,3,4], worst_validation_drawdown_percent: 10, compounded_close_drawdown_percent: 26,
+    }, 10000, 30, 25)
+    expect(crossed.eligible).toBe(false)
     expect(weak.eligible).toBe(false)
     expect(stable.eligible).toBe(true)
     expect(rankAutoFamilies([weak, stable])[0]?.method).toBe('TrailingPercent')
