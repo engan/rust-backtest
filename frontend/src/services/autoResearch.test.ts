@@ -54,6 +54,14 @@ describe('automatic strategy research', () => {
     }
   })
 
+  it('varies ADX recovery only in Improved mode', () => {
+    for (const mode of ['Original', 'LegacySafeguards', 'Improved']) {
+      const axes = createAutoFamilyGrids('EMA / VWAP', { ...base, behavior_mode: mode })[0]!.parameterGrid.axes.map(a => a.parameter)
+      expect(axes.includes('dmi_threshold')).toBe(mode !== 'Original')
+      expect(axes.includes('adx_resume_threshold')).toBe(mode === 'Improved')
+    }
+  })
+
   it('does not recommend a high-return family that fails OOS evidence checks', () => {
     const weak = assessAutoFamily('Combined', 162, {
       compounded_out_of_sample_net_profit: 4000, total_validation_trades: 10,

@@ -163,6 +163,21 @@ const rankedAutoFamilies = computed(() => {
   return rankAutoFamilies(completed.map((family) => family.evidence))
     .map((evidence) => completed.find((family) => family.method === evidence.method)!)
 })
+const compareWithIncumbent = (family: AutoFamilyRun) => {
+  const report = family.envelope?.report
+  const baseline = report?.incumbent
+  const windows = report?.walk_forward?.windows ?? []
+  if (!report?.final_selection?.confirmation || family.evidence?.compoundedCloseDrawdown == null ||
+      !baseline?.windows || !windows.length || windows.length !== baseline.windows.length) return null
+  let wins = 0
+  for (const [i, window] of windows.entries()) {
+    const selected = window.validation_summary?.pnl_total
+    const existing = baseline.windows[i]?.pnl_total
+    if (selected == null || existing == null || !Number.isFinite(selected) || !Number.isFinite(existing)) return null
+    if (selected > existing) wins++
+  }
+  return { baseline, total: windows.length, wins }
+}
 const outcome = computed(() => {
   if (isRunning.value) return { title: 'Research in progress', detail: 'The final assessment appears after the independent checks. Intermediate rankings are not a recommendation.' }
   if (!autoFamilies.value.length) return null
@@ -172,18 +187,30 @@ const outcome = computed(() => {
   const leader = recommendedAutoFamily.value
   if (!leader) {
     const first = rankedAutoFamilies.value[0]
+    const paired = first && compareWithIncumbent(first)
+    const minTrades = autoMarket.value?.assessmentMinimumTrades ?? first?.envelope?.reproducibility?.plan?.optimization?.min_trades ?? validation.minimumTrades
+    const maxDrawdown = autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown
+    if (paired && rankedAutoFamilies.value.length === AUTO_STOP_METHODS.length &&
+        paired.baseline.compounded_close_drawdown_percent != null &&
+        Math.max(paired.baseline.compounded_close_drawdown_percent, paired.baseline.worst_validation_drawdown_percent) <= maxDrawdown &&
+        paired.baseline.total_validation_trades >= minTrades && paired.baseline.compounded_out_of_sample_net_profit > 0 &&
+        paired.total >= 2 && paired.baseline.profitable_windows >= Math.ceil(paired.total / 2) &&
+        rankedAutoFamilies.value.every(f => {
+          const comparison = compareWithIncumbent(f)
+          return comparison && f.evidence.oosTrades >= minTrades && comparison.wins <= comparison.total / 2 &&
+            f.evidence.oosPnl <= comparison.baseline.compounded_out_of_sample_net_profit
+        })) {
+      return keep(`The existing setup earned ${number(paired.baseline.compounded_out_of_sample_net_profit)} USDT across ${paired.total} validation windows with ${number(paired.baseline.compounded_close_drawdown_percent, 1)}% combined drawdown. ${autoMethodLabel(first.method)}, the highest-ranked challenger, earned ${number(first.evidence.oosPnl)} USDT and beat it in ${paired.wins}/${paired.total} windows. All four challengers had enough trades to compare.`)
+    }
     return insufficient(first
       ? `No method passed all walk-forward checks. ${autoMethodLabel(first.method)}: ${first.evidence.reason}.`
       : 'No method produced enough training evidence. See the individual results below.')
   }
-  const report = leader.envelope?.report
-  const baseline = report?.incumbent
-  if (!report?.final_selection?.confirmation || !baseline?.windows || leader.evidence.compoundedCloseDrawdown == null) return insufficient('Run a new comparison to measure continuous drawdown and compare matching validation periods.')
-  const windows = report.walk_forward?.windows ?? []
-  if (!windows.length || windows.length !== baseline.windows.length || windows.some((w, i) => !Number.isFinite(w.validation_summary?.pnl_total) || !Number.isFinite(baseline.windows?.[i]?.pnl_total))) return insufficient('A complete set of matching validation periods is required to compare the two setups.')
-  const wins = windows.filter((w, i) => (w.validation_summary?.pnl_total ?? 0) > (baseline.windows?.[i]?.pnl_total ?? Infinity)).length
-  const comparison = `${autoMethodLabel(leader.method)} beat the existing setup in ${wins}/${windows.length} windows. Walk-forward P&L was ${number(leader.evidence.oosPnl)} versus ${number(baseline.compounded_out_of_sample_net_profit)} USDT. Drawdown on the combined equity curve was ${number(leader.evidence.compoundedCloseDrawdown, 1)}%.`
-  if (leader.evidence.oosPnl <= baseline.compounded_out_of_sample_net_profit || wins <= windows.length / 2) return keep(comparison)
+  const paired = compareWithIncumbent(leader)
+  if (!paired) return insufficient('Run a new comparison with continuous drawdown and complete matching validation periods.')
+  const { baseline, wins, total } = paired
+  const comparison = `${autoMethodLabel(leader.method)} beat the existing setup in ${wins}/${total} windows. Walk-forward P&L was ${number(leader.evidence.oosPnl)} versus ${number(baseline.compounded_out_of_sample_net_profit)} USDT. Drawdown on the combined equity curve was ${number(leader.evidence.compoundedCloseDrawdown!, 1)}%.`
+  if (leader.evidence.oosPnl <= baseline.compounded_out_of_sample_net_profit || wins <= total / 2) return keep(comparison)
   const h = autoHoldout.value
   if (!h || h.incumbentPnl == null || h.incumbentTrades == null) return insufficient(`${comparison} The final comparison is missing.`)
   if (h.pnl <= 0 || h.pnl <= h.incumbentPnl || h.drawdown > (autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown)) return keep(`${comparison} Final-period P&L was ${number(h.pnl)} versus ${number(h.incumbentPnl)} USDT, with ${number(h.drawdown, 1)}% drawdown.`)
@@ -207,7 +234,7 @@ const setup = reactive({
   searchBudget: 20000,
 })
 
-const autoMarket = ref<(typeof setup & { actualHistory?: string; assessmentMaxDrawdown?: number }) | null>(null)
+const autoMarket = ref<(typeof setup & { actualHistory?: string; assessmentMaxDrawdown?: number; assessmentMinimumTrades?: number }) | null>(null)
 
 const execution = reactive({
   initialCapital: 10000,
@@ -730,7 +757,7 @@ const runAutomaticResearch = async () => {
   }
 
   const currentSetup = { ...setup }
-  autoMarket.value = { ...setup, assessmentMaxDrawdown: validation.maximumDrawdown }
+  autoMarket.value = { ...setup, assessmentMaxDrawdown: validation.maximumDrawdown, assessmentMinimumTrades: validation.minimumTrades }
   const incumbent = { strategy: setup.strategy === 'EMA / VWAP' ? 'ema_vwap' : 'sma_crossover', params: JSON.parse(JSON.stringify(baseParams.value)) }
   const currentExecution = { ...execution }
   const currentValidation = { ...validation, method: 'Rolling walk-forward' }

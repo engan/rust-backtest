@@ -59,12 +59,13 @@ export const createAutoFamilyGrids = (
     }
     return { parameter: id, values }
   })
+  const improved = base.behavior_mode === 'Improved'
   if (base.behavior_mode !== 'Original') {
     axes.push({ parameter: 'enable_dmi_filter', values: [false, true] },
-      { parameter: 'dmi_threshold', values: unique([Number(base.dmi_threshold ?? 14.05), 12, 18, 22, 26, 30]) },
-      { parameter: 'adx_resume_threshold', values: unique([Number(base.adx_resume_threshold ?? 16), 18, 24, 28, 32, 36]) })
+      { parameter: 'dmi_threshold', values: unique([Number(base.dmi_threshold ?? 14.05), 12, 18, 22, 26, 30]) })
+    if (improved) axes.push({ parameter: 'adx_resume_threshold', values: unique([Number(base.adx_resume_threshold ?? 16), 18, 24, 28, 32, 36]) })
   }
-  const percent = base.atr_threshold_percent === true && base.behavior_mode === 'Improved'
+  const percent = base.atr_threshold_percent === true && improved
   const threshold = percent ? 'atr_threshold_fl_percent' : 'atr_threshold_fl'
   axes.push({ parameter: threshold, values: unique([Number(base[threshold] ?? 1.3), 0.5, 1, 1.5, 2, 3]) })
   const stops = [0.75, 1, 1.5, 2, 2.5, 3, 4, 5, 6]

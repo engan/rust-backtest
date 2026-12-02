@@ -160,6 +160,34 @@ describe('one-click automatic optimization', () => {
     wrapper.unmount()
   })
 
+  it('keeps the incumbent when all four adequately sampled methods lose the comparison', async () => {
+    const normal = mocks.getResearchReport.getMockImplementation()!
+    mocks.getResearchReport.mockImplementation(async (id) => {
+      const envelope = await normal(id)
+      const walk = envelope.report.walk_forward
+      walk.compounded_out_of_sample_net_profit = 200
+      walk.total_validation_trades = 40
+      walk.profitable_windows = 1
+      for (const w of walk.windows) w.validation_summary.pnl_total = w.window_index === 0 ? 350 : -50
+      return envelope
+    })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/optimize', component: OptimizeView }] })
+    await router.push('/optimize')
+    await router.isReady()
+    const wrapper = mount(OptimizeView, { global: { plugins: [router], stubs: { FieldTooltip: true } } })
+    await wrapper.get('#train-days').setValue('20')
+    await wrapper.get('#validate-days').setValue('15')
+    await wrapper.get('#step-days').setValue('15')
+    await wrapper.get('.research-column:nth-child(2) button.research-primary').trigger('click')
+    await flushPromises()
+    const assessment = wrapper.get('[aria-label="Research assessment"]').text()
+    expect(assessment).toContain('Keep existing setup')
+    expect(assessment).toContain('1/4 windows')
+    expect(mocks.createResearchJob).toHaveBeenCalledTimes(4)
+    expect(mocks.createMonteCarloJob).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('uses pre-window indicator history for short validation periods', async () => {
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/optimize', component: OptimizeView }] })
     await router.push('/optimize')

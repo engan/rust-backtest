@@ -56,7 +56,10 @@ higher compounded walk-forward P&L, wins against the incumbent in a majority
 of matching windows, and a positive holdout ahead of the incumbent with at
 least 30 closed trades. Monte Carlo must finish with loss frequency below 50%
 and its 95th-percentile drawdown within the selected limit. These are decision
-rules for historical evidence. The latest refit has its own untested status.
+rules for historical evidence. When all four methods have enough trades and
+lose the comparison, the assessment retains an existing setup that meets the
+same walk-forward evidence checks. The final holdout stays reserved.
+The latest refit has its own untested status.
 Sampled browser reports retain the ten highest-ranked diagnostic rows, the total
 evaluated, the seed, parameter axes and window evidence. Native CLI reports
 retain the complete diagnostic ranking. Archived comparisons can still be inspected.
