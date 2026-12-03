@@ -75,6 +75,10 @@ retain the complete diagnostic ranking. Archived comparisons can still be inspec
 - **All selected parameters** exposes the complete executable parameter object.
 - **Open selected setup in Backtest** transfers parameters, market, exact candle count,
   exclusive cutoff, capital, costs and margin flags, then runs the Backtest.
+- When the assessment says **Keep existing setup**, **Open existing setup in Backtest**
+  replays the original strategy parameters on the same research dates, including
+  its original stop method, costs and exchange increments. The resulting P&L
+  covers the full research period. The walk-forward total covers validation windows.
 - **Inspect latest setup in Backtest** uses the separate latest calibration period.
   Its return is training performance and must not be presented as future validation.
 
@@ -86,3 +90,17 @@ Repeat with new closed candles at the selected step interval to assess changing
 market conditions. There is no background trading or scheduled recalibration.
 Export the comparison to retain the methods, calibration dates, benchmark, holdout,
 Monte Carlo references and separate next-period calibration.
+
+## Comparing a Backtest with TradingView
+
+After a run, **TradingView comparison** shows the strategy, stop method, market,
+actual candle count, first and last candle opens, and exclusive cutoff in UTC.
+Match the symbol, interval, strategy settings and history in TradingView.
+When the cutoff is blank, the latest candle may still be forming.
+
+Open **Compare TradingView trade CSV** and choose or drop an English **List of
+trades** export. Set the export's time zone (default **Europe/Oslo**). The file
+is read locally. The comparison starts with the earliest entry and shows the
+first differing entry or exit with both sets of values. It checks direction,
+timestamp at export precision, signal, fill price, quantity and, when supplied,
+closed net P&L to the nearest cent.

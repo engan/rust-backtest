@@ -1,5 +1,4 @@
-import { ref } from 'vue';
-import { useKlines } from '@/composables/useKlines';
+import { fetchBinanceKlines, type Kline } from '@/services/binanceAPI';
 import type { BacktestResult, BacktestConfig } from '@/types/common_strategy_types';
 import type { EmaVwapParams, SmaParams } from '@/types/common_strategy_types';
 import type { RoundingFlags } from '@/types/common_strategy_types'
@@ -26,103 +25,27 @@ const getWasm = async (): Promise<WasmModule> => {
   return wasm!;
 };
 
-/* ------------------------------------------------------------------ */
-/* 1)  initWasm                                                       */
-/* ------------------------------------------------------------------ */
-/* const initWasm = async (): Promise<WasmModule> => {
-  if (!wasm) {
-    // NB: identisk sti som i type-aliaset (men .js-suffiks fordi det er runtime)
-    const mod = await import('@/rust/pkg/rust_backtest_proprietary.js');
-    await mod.default();           // intialiser wasm-bindingene
-    wasm = mod;                    // husk i modul-cache
+type Market = { symbol: string; interval: string; limit: number; endTimeExclusive?: number }
+type Options<T> = Market & { initialCapital: number; config: BacktestConfig; params: T; priceToTick: boolean }
+const rounding = (priceToTick: boolean): RoundingFlags => ({
+  price_to_tick: priceToTick, quantity_step: false, sl_tp_tick: false,
+})
+
+async function simulate(market: Market, execute: (wasm: WasmModule, bars: Kline[]) => BacktestResult) {
+  const wasm = await getWasm()
+  const bars = await fetchBinanceKlines(market.symbol, market.interval, market.limit, market.endTimeExclusive)
+  if (!bars.length) throw new Error('No klines returned from API.')
+  return {
+    result: execute(wasm, bars),
+    candleRange: { count: bars.length, firstOpenMs: bars[0]!.timestamp, lastOpenMs: bars[bars.length - 1]!.timestamp },
   }
-  return wasm!;                    // non-null assertion ✔
-}; */
+}
 
-/* ------------------------------------------------------------------ */
-/* 2)  composable-API                                                 */
-/* ------------------------------------------------------------------ */
 export function useBacktest() {
-  const isLoading = ref(false);
-  const { klines, isLoading: klinesAreLoading, error, loadKlines } = useKlines();
-
-  /* ------------ SMA (Full) ---------------------------------------- */
-  const runSmaCrossoverBacktest = async (opt: {
-    symbol: string;
-    interval: string;
-    limit: number;
-    endTimeExclusive?: number;
-    initialCapital: number;
-    config: BacktestConfig;
-    params: SmaParams;
-    priceToTick: boolean;
-  }): Promise<BacktestResult> => {
-    isLoading.value = true;
-    try {
-      const wasmInst = await getWasm();
-      await loadKlines(opt.symbol, opt.interval, opt.limit, opt.endTimeExclusive);
-
-      if (error.value) throw new Error(error.value);
-      if (!klines.value.length) throw new Error('No klines returned from API.');
-
-      const flags: RoundingFlags = {
-        price_to_tick: opt.priceToTick,
-        quantity_step: false,
-        sl_tp_tick: false,
-      };
-
-      return wasmInst.run_sma_crossover_backtest(
-        klines.value,
-        opt.config,
-        opt.initialCapital,
-        opt.params,
-        flags,
-      ) as BacktestResult;
-    } finally {
-      isLoading.value = false;
-    }
-  };
-
-  /* ------------ EMA/VWAP ------------------------------------------ */
-  const runEmaVwapBacktest = async (opt: {
-    symbol: string;
-    interval: string;
-    limit: number;
-    endTimeExclusive?: number;
-    initialCapital: number;
-    config: BacktestConfig;
-    params: EmaVwapParams;
-    priceToTick: boolean;
-  }): Promise<BacktestResult> => {
-    isLoading.value = true;
-    try {
-      const wasmInst = await getWasm();
-      await loadKlines(opt.symbol, opt.interval, opt.limit, opt.endTimeExclusive);
-
-      if (error.value) throw new Error(error.value);
-      if (!klines.value.length) throw new Error('No klines returned from API.');
-
-      const flags: RoundingFlags = {
-        price_to_tick: opt.priceToTick,
-        quantity_step: false,
-        sl_tp_tick: false,
-      };
-
-      return wasmInst.run_ema_vwap_backtest(
-        klines.value,
-        opt.config,
-        opt.initialCapital,
-        opt.params,
-        flags,
-      ) as BacktestResult;
-    } finally {
-      isLoading.value = false;
-    }
-  };
-
-  return { 
-    isLoading, 
-    runSmaCrossoverBacktest, 
-    runEmaVwapBacktest,
-  };
+  return {
+    runSmaCrossoverBacktest: (opt: Options<SmaParams>) => simulate(opt, (wasm, bars) =>
+      wasm.run_sma_crossover_backtest(bars, opt.config, opt.initialCapital, opt.params, rounding(opt.priceToTick))),
+    runEmaVwapBacktest: (opt: Options<EmaVwapParams>) => simulate(opt, (wasm, bars) =>
+      wasm.run_ema_vwap_backtest(bars, opt.config, opt.initialCapital, opt.params, rounding(opt.priceToTick))),
+  }
 }

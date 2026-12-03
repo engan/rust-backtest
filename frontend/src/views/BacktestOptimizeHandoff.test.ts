@@ -35,7 +35,7 @@ const result = {
 beforeEach(() => {
   sessionStorage.clear()
   localStorage.clear()
-  mocks.runBacktest.mockResolvedValue(result)
+  mocks.runBacktest.mockResolvedValue({ result, candleRange: { count: 4320, firstOpenMs: 1710000000000, lastOpenMs: 1725548400000 } })
   mocks.fetchSymbolFilters.mockResolvedValue({ tickSize: 0.01, stepSize: 0.001 })
 })
 afterEach(() => vi.clearAllMocks())
@@ -97,6 +97,7 @@ describe('Open in Optimize', () => {
 
   it('loads and runs a selected native candidate with the exact frozen market and costs', async () => {
     saveBacktestHandoff({
+      source: 'existing',
       strategy: 'emaVwap',
       parameters: { ema_length: 126, ema_source: 'HLC3', vwap_anchor_period: 'Week', vwap_source: 'Low',
         trailing_sl_perc: 2.8, fixed_tp_for_trailing_perc: 6.9, max_drawdown_perc: 12,
@@ -116,7 +117,34 @@ describe('Open in Optimize', () => {
     expect((wrapper.get('#end-before').element as HTMLInputElement).value).toBe('2026-09-25T10:00')
     expect((wrapper.get('#commission').element as HTMLInputElement).value).toBe('0.08')
     expect((wrapper.get('#margin-short').element as HTMLInputElement).value).toBe('25')
+    const comparison = wrapper.get('[aria-label="TradingView comparison"]').text()
+    expect(comparison).toContain('Existing setup')
+    expect(comparison).toContain('Bars used4320')
+    expect(comparison).toContain('2026-09-25 10:00')
     expect(sessionStorage.getItem('research-to-backtest')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('compares a dropped trade file locally and updates the result when the export zone changes', async () => {
+    mocks.runBacktest.mockResolvedValueOnce({
+      result: { ...result, trade_log: [{ trade_id: 1, bar_index: 1, timestamp: Date.parse('2026-07-01T08:00Z'),
+        event_type: 'Entry', direction: 'long', signal: 'Std', price: 10, quantity: 1 }] },
+      candleRange: { count: 2, firstOpenMs: Date.parse('2026-07-01T07:00Z'), lastOpenMs: Date.parse('2026-07-01T08:00Z') },
+    })
+    const wrapper = mount(DashboardView, { global: { stubs: { RouterLink: true, PnlChart: true, FieldTooltip: true } } })
+    await wrapper.get('.backtest-run-button').trigger('click')
+    await flushPromises()
+    const card = wrapper.get('[aria-label="TradingView comparison"]')
+    const file = { name: 'example.csv', text: async () =>
+      'Trade number,Type,Date and time,Signal,Price USDT,Size (qty)\n1,Entry long,2026-07-01 10:00,Buy Std,10,1' }
+    await card.get('.import-controls').trigger('drop', { dataTransfer: { files: [file] } })
+    await flushPromises()
+    expect(card.text()).toContain('The trade event matches.')
+    await card.get('input[type="text"]').setValue('UTC')
+    expect(card.text()).toContain('First difference · Trade #1 · Entry')
+    expect(card.text()).toContain('2026-07-01 08:00')
+    await card.get('.file-info button').trigger('click')
+    expect(card.text()).not.toContain('First difference')
     wrapper.unmount()
   })
 

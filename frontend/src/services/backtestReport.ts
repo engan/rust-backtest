@@ -6,6 +6,8 @@ let inMemorySnapshot: BacktestAnalysisSnapshot | null = null
 export type BacktestAnalysisSnapshot = {
   version: 1
   capturedAt: string
+  source?: 'existing' | 'candidate' | 'latest'
+  candleRange?: { count: number; firstOpenMs: number; lastOpenMs: number }
   strategy: string
   strategyLabel: string
   parameters: Record<string, unknown>

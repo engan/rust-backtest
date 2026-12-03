@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import OptimizeView from './OptimizeView.vue'
+import { consumeBacktestHandoff } from '@/services/researchHandoff'
 
 const mocks = vi.hoisted(() => ({
   createResearchJob: vi.fn(),
@@ -78,7 +79,7 @@ beforeEach(() => {
 
 describe('one-click automatic optimization', () => {
   it('runs all four methods on shared data and selects the eligible OOS leader', async () => {
-    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/optimize', component: OptimizeView }] })
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/optimize', component: OptimizeView }, { path: '/', component: { template: '<main />' } }] })
     await router.push('/optimize')
     await router.isReady()
     const wrapper = mount(OptimizeView, { global: { plugins: [router], stubs: { FieldTooltip: true } } })
@@ -128,6 +129,14 @@ describe('one-click automatic optimization', () => {
 
     const restored = mount(OptimizeView, { global: { plugins: [router], stubs: { FieldTooltip: true } } })
     await flushPromises()
+    const existing = restored.get('[aria-label="Research assessment"] button')
+    expect(existing.text()).toBe('Open existing setup in Backtest')
+    await existing.trigger('click')
+    expect(consumeBacktestHandoff()).toMatchObject({
+      source: 'existing', strategy: 'emaVwap', parameters: requests[0].plan.incumbent.params,
+      market: { dataLimit: 1640, endBeforeUtc: requests[0].dataset.endBeforeUtc },
+      execution: { tickSize: 0.01, stepSize: 0.001, commissionPercent: 0.05 },
+    })
     expect(restored.text()).toContain('Holdout needs review')
     expect(restored.text()).toContain('Untouched final period')
     expect(restored.text()).toContain('This NEW setup has no later validation')

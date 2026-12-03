@@ -16,7 +16,7 @@
           v-show="manualOpen" class="backtest-run-button"
           type="button"
           :disabled="isLoading"
-          @click="runBacktest"
+          @click="runBacktest()"
         >
           {{ isLoading ? 'Running backtest…' : '▶ Run backtest' }}
         </button>
@@ -668,6 +668,8 @@
           </section>
         </div>
 
+        <TradingViewComparison v-if="completedRun" :key="completedRun.capturedAt" :run="completedRun" />
+
         <section class="research-card backtest-chart-card">
           <h2 class="research-card-title">
             Equity &amp; Drawdown
@@ -910,6 +912,8 @@ import PnlChart from '@/components/PnlChart.vue'
 import FieldTooltip from '@/components/FieldTooltip.vue'
 import { loadPreset, savePreset, parsePreset, type TvPreset } from '@/services/tvPreset.ts'
 import { clearBacktestAnalysis, saveBacktestAnalysis, type BacktestAnalysisSnapshot } from '@/services/backtestReport'
+import TradingViewComparison from '@/components/TradingViewComparison.vue'
+import { tradeSignalLabels } from '@/services/tradeSignals'
 import { consumeBacktestHandoff, saveResearchHandoff } from '@/services/researchHandoff'
 import { tradeCommission } from '@/services/tradeMetrics'
 
@@ -1002,64 +1006,7 @@ const tvPercent4dp = (amount: number, entryPrice: number, entryQty: number) => {
   return base ? r4((amount / base) * 100) : 0
 }
 
-// Normaliser SignalType fra Rust til en enkel nøkkel
-function normSignal(ev: TradeEvent | undefined): string {
-  if (!ev) return ''
-  return String(ev.signal ?? '')
-    .replace(/^(Buy|Sell)\s*/i, '') // fjern "Buy"/"Sell" prefiks fra ev.signal
-    .replace(/[_\s-]/g, '')
-    .toLowerCase()
-}
-
-// TradingView prefixes an order comment with the strategy order id (Buy/Sell),
-// which is also the direction of the open trade for close orders.
-function orderSide(ev: TradeEvent): 'Buy' | 'Sell' {
-  return ev.direction === 'long' ? 'Buy' : 'Sell'
-}
-
-// Bruk orderSide + fin tittel
-function signalLabel(ev: TradeEvent): string {
-  const side = orderSide(ev)
-  const key = normSignal(ev)
-
-  if (key === 'margincall') return 'Margin Call'
-  // Rust uses Reversal internally for an opposite-cross close. Pine reports
-  // that same exit using the strategy.close comment "Buy/Sell Close Opposite".
-  if (ev.event_type === 'Exit' && (key === 'reversal' || key === 'closeopposite')) return `${side} Close Opposite`
-
-  const TITLE: Record<string, string> = {
-    // Entry
-    std: 'Std',
-    flclose: 'FL Close',
-    flhighlow: 'FL High/Low',
-    flatr: 'FL ATR',
-    // Exit
-    slriskbased: 'SL Risk-Based',
-    slfixed: 'SL Fixed %',
-    sltrailing: 'SL Trailing %',
-    slcombined: 'SL Combined',
-    tp: 'TP',
-    maxdrawdownclose: 'Max Drawdown Close',
-    maxconsecutivelossesclose: 'Max Consecutive Losses Close',
-    dmiweaktrendclose: 'DMI Weak Trend Close',
-    drawdownandlossesclose: 'Maximum drawdown + consecutive losses Close',
-    nonpositiveequityclose: 'Non-positive equity Close',
-    adxwarmupclose: 'ADX warm-up Close',
-    adxrecoveryclose: 'ADX recovery Close',
-    // Entry/Exit
-    reversal: 'Reversal',
-    closeopposite: 'Close Opposite',
-    margincall: 'Margin Call',
-  }
-
-  const reason = TITLE[key] ?? ''
-  if (key.endsWith('close') && !['flclose'].includes(key)) {
-    if (key === 'maxdrawdownclose') return 'Maximum drawdown Close'
-    if (key === 'maxconsecutivelossesclose') return 'Consecutive losses Close'
-    return reason || side
-  }
-  return reason ? `${side} ${reason}` : side
-}
+const signalLabel = computed(() => tradeSignalLabels(results.value?.trade_log ?? []))
 
 function onPastePreset(e: ClipboardEvent) {
   const txt = e.clipboardData?.getData('text') ?? ''
@@ -1139,7 +1086,8 @@ const emaVwapParams = reactive<EmaVwapParams>({
 })
 
 // Bruk useBacktest composable
-const { isLoading, runSmaCrossoverBacktest, runEmaVwapBacktest } = useBacktest()
+const isLoading = ref(false)
+const { runSmaCrossoverBacktest, runEmaVwapBacktest } = useBacktest()
 
 // --- Input variabler ---
 const symbol = ref('SOLUSDT')
@@ -1379,10 +1327,12 @@ onActivated(() => {
   marginLongPercent.value = handoff.execution.marginLongPercent ?? 100
   marginShortPercent.value = handoff.execution.marginShortPercent ?? 100
   presetEnabled.value = false
-  void runBacktest()
+  void runBacktest(handoff.source, handoff.execution)
 })
 
-const runBacktest = async () => {
+let runId = 0
+const runBacktest = async (source?: BacktestAnalysisSnapshot['source'], replay?: BacktestAnalysisSnapshot['execution']) => {
+  const id = ++runId
   const runSettings = captureCurrentBacktestSettings()
   results.value = null
   completedRun.value = null
@@ -1397,7 +1347,9 @@ const runBacktest = async () => {
       throw new Error('Invalid backtest end time.')
     }
     // Dynamisk tick size hentes fra API
-    const filters = await fetchSymbolFilters(runSettings.market.symbol)
+    const filters = replay?.tickSize && replay.stepSize
+      ? { tickSize: replay.tickSize, stepSize: replay.stepSize }
+      : await fetchSymbolFilters(runSettings.market.symbol)
     // hent antall desimaler fra tick/step (robust for 0.1, 0.01, 0.0001, osv.)
     const decimalsFromStep = (x: number | string) => {
       const s = String(x)
@@ -1408,6 +1360,7 @@ const runBacktest = async () => {
       const i = s.indexOf('.')
       return i === -1 ? 0 : s.length - i - 1
     }
+    if (id !== runId) return
     priceDecimals.value = decimalsFromStep(filters.tickSize)
     qtyDecimals.value = decimalsFromStep(filters.stepSize)
     const backtestConfig: BacktestConfig = {
@@ -1419,7 +1372,7 @@ const runBacktest = async () => {
       margin_long_percent: runSettings.execution.marginLongPercent,
       margin_short_percent: runSettings.execution.marginShortPercent,
     }
-    let outcome: BacktestResult
+    let outcome: Awaited<ReturnType<typeof runSmaCrossoverBacktest>>
     // Kall riktig Rust-funksjon basert på valgt strategi
     if (runSettings.strategy === 'smaCross') {
       outcome = await runSmaCrossoverBacktest({
@@ -1444,19 +1397,23 @@ const runBacktest = async () => {
         priceToTick: runSettings.execution.priceToTick ?? false,
       })
     }
+    if (id !== runId) return
     quoteCurrency.value = runSettings.execution.quoteCurrency
-    results.value = outcome
+    results.value = outcome.result
     completedRun.value = {
       ...runSettings,
       execution: { ...runSettings.execution, tickSize: filters.tickSize, stepSize: filters.stepSize },
-      results: outcome,
+      results: outcome.result,
+      candleRange: outcome.candleRange,
+      source,
     }
     cacheBacktestAnalysis()
   } catch (error) {
+    if (id !== runId) return
     console.error('Failed to run backtest:', error)
     backtestError.value = error instanceof Error ? error.message : 'The backtest failed.'
   } finally {
-    isLoading.value = false
+    if (id === runId) isLoading.value = false
   }
 }
 

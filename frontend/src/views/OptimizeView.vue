@@ -87,13 +87,15 @@ type ResearchEnvelope = {
   reproducibility?: {
     dataset?: { symbol?: string; timeframe?: string; endBeforeUtc?: string | null; requestedBars?: number }
     evaluatedCandidates?: number
-    fingerprint?: { bars?: number }
+    fingerprint?: { bars?: number; lastTimestamp?: number }
     parameterGrid?: {
       base?: { strategy?: string; params?: Record<string, unknown> }
       axes?: Array<{ parameter?: string; values?: unknown[] }>
       max_candidates?: number
     }
     config?: {
+      tick_size?: number
+      step_size?: number
       commission_percent?: number
       slippage_ticks?: number
       enforce_margin?: boolean
@@ -131,20 +133,25 @@ const parameterDetails = computed(() => {
   return Object.entries((parameters ?? {}) as Record<string, unknown>)
 })
 const dateLabel = (value: number) => new Date(value).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
-const openCandidateInBacktest = (next = false) => {
-  const envelope = next ? nextPeriod.value : activeReport.value
-  const candidate = next ? envelope?.report?.final_selection?.selected_parameters
+const assessedEnvelope = computed(() => (recommendedAutoFamily.value ?? rankedAutoFamilies.value[0])?.envelope)
+const openCandidateInBacktest = (source: 'existing' | 'candidate' | 'latest' = 'candidate') => {
+  const envelope = source === 'existing' ? assessedEnvelope.value : source === 'latest' ? nextPeriod.value : activeReport.value
+  const candidate = source === 'existing' ? envelope?.report?.incumbent?.parameters
+    : source === 'latest' ? envelope?.report?.final_selection?.selected_parameters
     : recommendedAutoSelection.value?.selected_parameters ?? selectedCandidateRow.value?.parameters
   const definition = envelope?.reproducibility
   if (!candidate?.params || !definition?.dataset || !definition.config) return
   saveBacktestHandoff({
+    source,
     strategy: candidate.strategy === 'sma_crossover' ? 'smaCross' : 'emaVwap',
     parameters: candidate.params as Record<string, unknown>,
     market: { symbol: definition.dataset.symbol ?? setup.symbol, timeframe: definition.dataset.timeframe ?? setup.timeframe,
       dataLimit: definition.fingerprint?.bars ?? definition.dataset.requestedBars ?? setup.dataset,
-      endBeforeUtc: definition.dataset.endBeforeUtc ?? null },
+      endBeforeUtc: definition.dataset.endBeforeUtc?.replace(/Z$/, '') || (definition.fingerprint?.lastTimestamp != null
+        ? new Date(definition.fingerprint.lastTimestamp + 1000).toISOString().slice(0, 19) : null) },
     execution: { initialCapital: definition.initialCapital ?? execution.initialCapital,
       commissionPercent: definition.config.commission_percent ?? 0, slippageTicks: definition.config.slippage_ticks ?? 0,
+      tickSize: definition.config.tick_size, stepSize: definition.config.step_size,
       priceToTick: definition.flags?.price_to_tick ?? false, quoteCurrency: 'USDT',
       marginEnforcementEnabled: definition.config.enforce_margin ?? false,
       marginLongPercent: definition.config.margin_long_percent ?? 100, marginShortPercent: definition.config.margin_short_percent ?? 100 },
@@ -1166,6 +1173,7 @@ onActivated(() => {
     <section v-if="researchMode === 'automatic' && outcome" class="research-card" aria-label="Research assessment">
       <h2 class="research-card-title">{{ outcome.title }}</h2>
       <div class="research-card-body"><p>{{ outcome.detail }}</p><p v-if="autoMarket?.actualHistory">{{ autoMarket.actualHistory }}</p>
+      <button v-if="outcome.title === 'Keep existing setup' && assessedEnvelope?.report?.incumbent?.parameters" type="button" class="research-secondary" @click="openCandidateInBacktest('existing')">Open existing setup in Backtest</button>
       <p v-if="nextPeriod">The tested setup and the latest-period setup are separate. Use the Backtest buttons below to inspect either one.</p></div>
     </section>
     <div class="research-mode-switch" role="group" aria-label="Optimization mode">
@@ -1484,7 +1492,7 @@ onActivated(() => {
               {{ describeParameters(nextPeriod.report.final_selection?.selected_parameters?.params ?? {}) }}.
               Uses the newest data, including the former holdout. This NEW setup has no later validation; the earlier holdout verdict applies only to the earlier setup. Recalibrate after the next {{ validation.stepDays }} days with new closed candles.
               <details class="parameter-details"><summary>All next-period parameters</summary><div class="parameter-scroll"><table><thead><tr><th>Parameter</th><th>Latest setup (not validated on later data)</th></tr></thead><tbody><tr v-for="(value, key) in nextPeriod.report.final_selection?.selected_parameters?.params" :key="key"><th scope="row">{{ String(key).replaceAll('_', ' ') }}</th><td>{{ formatBaseValue(value) }}</td></tr></tbody></table></div></details>
-              <button type="button" class="research-secondary" @click="openCandidateInBacktest(true)">Inspect latest setup in Backtest</button>
+              <button type="button" class="research-secondary" @click="openCandidateInBacktest('latest')">Inspect latest setup in Backtest</button>
             </div>
             <div v-if="autoMonte" class="research-inline-notice">
               Automatic Monte Carlo · {{ autoMonte.sourceTrades }} walk-forward trades: 5th percentile {{ autoMonte.p05 >= 0 ? '+' : '' }}{{ number(autoMonte.p05) }} USDT, simulated loss share {{ number(autoMonte.lossProbability * 100, 1) }}%, 95th-percentile drawdown {{ number(autoMonte.p95Drawdown, 1) }}%.
