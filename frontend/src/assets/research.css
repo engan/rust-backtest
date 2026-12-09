@@ -95,6 +95,10 @@
   grid-template-columns: minmax(260px, 0.78fr) minmax(440px, 1.35fr) minmax(520px, 1.55fr);
 }
 
+.optimize-layout--automatic {
+  grid-template-columns: minmax(260px, 0.78fr) minmax(520px, 1.55fr) minmax(440px, 1.35fr);
+}
+
 .monte-layout {
   grid-template-columns: minmax(300px, 0.78fr) minmax(720px, 2.8fr);
 }
@@ -459,6 +463,10 @@
   text-align: left;
 }
 
+.auto-results-table th {
+  white-space: normal;
+}
+
 .results-table tbody tr {
   cursor: pointer;
   transition: background-color 0.14s ease;
@@ -749,6 +757,11 @@
 }
 
 @media (max-width: 680px) {
+  .auto-results-table th,
+  .auto-results-table td {
+    padding-inline: 0.25rem;
+  }
+
   .base-settings-grid { grid-template-columns: 1fr; }
   .research-page-header {
     align-items: flex-start;

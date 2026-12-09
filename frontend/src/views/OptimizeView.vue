@@ -1181,7 +1181,7 @@ onActivated(() => {
       <button type="button" :class="{ active: researchMode === 'manual' }" :disabled="isRunning" @click="researchMode = 'manual'">Manual search</button>
     </div>
 
-    <div class="research-layout optimize-layout">
+    <div class="research-layout optimize-layout" :class="{ 'optimize-layout--automatic': researchMode === 'automatic' }">
       <div class="research-column">
         <section class="research-card">
           <h2 class="research-card-title">Research Setup</h2>
@@ -1448,9 +1448,7 @@ onActivated(() => {
             </div>
           </div>
         </section>
-      </div>
 
-      <div class="research-column">
         <section v-if="researchMode === 'automatic'" class="research-card">
           <h2 class="research-card-title">Walk-forward comparison <small>Provisional OOS ranking</small></h2>
           <p class="research-axis-intro auto-ranking-note">Methods that pass the evidence checks come first. Within each group, ranking uses compounded return and the larger of combined bar-close drawdown and worst intrabar window drawdown (5% floor).</p>
@@ -1504,7 +1502,9 @@ onActivated(() => {
             <p v-for="family in autoFamilies.filter((row) => row.status === 'failed')" :key="family.method" class="research-axis-intro metric-negative">{{ autoMethodLabel(family.method) }} failed: {{ family.error }}</p>
           </div>
         </section>
+      </div>
 
+      <div class="research-column">
         <section class="research-card">
           <h2 class="research-card-title">
             Best Candidates
@@ -1568,7 +1568,7 @@ onActivated(() => {
               None of the broad starting points passed the research-period filters. Refinement found the current setup shown below; the numbered rows remain visible as starting-point evidence.
             </div>
             <div v-if="recommendedAutoSelection?.selected_parameters" class="research-inline-notice">
-              <strong>{{ activeReport?.report?.calibration ? 'Setup calibrated before the holdout:' : 'Setup selected on the research period:' }}</strong> {{ describeParameters(recommendedAutoSelection.selected_parameters.params ?? {}) }}. {{ activeReport?.report?.calibration ? 'It was chosen on the latest training window before the holdout;' : 'This older report selected it on the complete research period;' }} {{ autoHoldout && selectedAutoMethod === autoHoldout.method ? 'the separate final-period result above checks it on later data.' : 'no separate final-period result is available for this setup.' }} Click a numbered row to inspect another research-period candidate.
+              <strong>{{ activeReport?.report?.calibration ? 'Setup calibrated before the holdout:' : 'Setup selected on the research period:' }}</strong> {{ describeParameters(recommendedAutoSelection.selected_parameters.params ?? {}) }}. {{ activeReport?.report?.calibration ? 'It was chosen on the latest training window before the holdout;' : 'This older report selected it on the complete research period;' }} {{ autoHoldout && selectedAutoMethod === autoHoldout.method ? 'see Walk-forward comparison for its result on the final period.' : 'no separate final-period result is available for this setup.' }} Click a numbered row to inspect another research-period candidate.
             </div>
             <div class="research-summary-line">
               <span>Walk-forward selection · compounded OOS equity P&amp;L</span>
