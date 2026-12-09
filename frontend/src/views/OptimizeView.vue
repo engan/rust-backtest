@@ -1549,6 +1549,70 @@ onActivated(() => {
               </tbody>
             </table>
           </div>
+        </section>
+
+        <section class="research-card">
+          <h2 class="research-card-title">
+            Return vs Drawdown
+            <small v-if="candidates.length">{{ candidates.length }} ranked {{ candidates.length === 1 ? 'candidate' : 'candidates' }}{{ candidatePoints.length > candidates.length ? ' + refined setup' : '' }}</small>
+          </h2>
+          <div v-if="candidatePoints.length" class="chart-frame">
+            <svg viewBox="0 0 560 255" role="img" aria-label="Return versus drawdown scatter plot">
+              <g>
+                <line
+                  v-for="x in [55, 155, 255, 355, 455, 535]"
+                  :key="`x${x}`"
+                  :x1="x"
+                  y1="18"
+                  :x2="x"
+                  y2="215"
+                  class="chart-grid-line"
+                />
+                <line
+                  v-for="y in [18, 67, 116, 165, 215]"
+                  :key="`y${y}`"
+                  x1="55"
+                  :y1="y"
+                  x2="535"
+                  :y2="y"
+                  class="chart-grid-line"
+                />
+              </g>
+              <g>
+                <circle
+                  v-for="point in candidatePoints"
+                  :key="point.rank"
+                  :cx="point.x"
+                  :cy="point.y"
+                  :r="selectedRank === point.rank ? 7 : 4.5"
+                  :fill="selectedRank === point.rank ? '#2699ff' : point.rank === 0 ? '#a9b7ff' : point.eligible ? '#46dd89' : '#72869b'"
+                  :stroke="selectedRank === point.rank ? '#d8eeff' : 'none'"
+                  stroke-width="2"
+                >
+                  <title>{{ point.rank > 0 ? `#${point.rank} · ` : '' }}{{ point.label }} · P&amp;L {{ number(point.netProfit) }} · DD {{ number(point.drawdown, 1) }}%</title>
+                </circle>
+              </g>
+              <text x="270" y="247" text-anchor="middle" class="chart-axis-label">
+                Maximum Drawdown
+              </text>
+              <text
+                transform="translate(14,135) rotate(-90)"
+                text-anchor="middle"
+                class="chart-axis-label"
+              >
+                Net P&amp;L
+              </text>
+            </svg>
+          </div>
+          <p v-else class="research-card-body">Run or import an optimization report to see the candidates.</p>
+          <p v-if="candidatePoints.length" class="scatter-caption">
+            Higher means more net profit on the ranking period. Farther left means lower drawdown. Select a row to highlight its point in blue.
+            <span v-if="candidatePoints.length > candidates.length">The extra point shows the refined setup. It is violet when a ranked row is selected.</span>
+          </p>
+        </section>
+
+        <section class="research-card">
+          <h2 v-if="activeReport?.report?.walk_forward" class="research-card-title">Report details</h2>
           <div v-if="activeReport?.report?.walk_forward" class="research-card-body">
             <div v-if="activeReport?.report?.calibration" class="research-inline-notice">Calibration: {{ dateLabel(activeReport.report.calibration.start_timestamp) }} – {{ dateLabel(activeReport.report.calibration.end_timestamp) }}. Ranking values cover the research period, not an untouched test.</div>
             <div v-if="recommendedAutoSelection?.confirmation" class="research-inline-notice">
@@ -1624,62 +1688,6 @@ onActivated(() => {
               {{ autoMonte && selectedRank === 0 && selectedAutoMethod === autoHoldout?.method ? 'View Monte Carlo' : 'Run Monte Carlo' }}
             </button>
           </div>
-        </section>
-
-        <section class="research-card">
-          <h2 class="research-card-title">Return vs Drawdown <small>{{ researchMode === 'automatic' ? 'Top 10 broad candidates + refined setup' : 'Top 10 full-period candidates' }}</small></h2>
-          <div class="chart-frame">
-            <svg viewBox="0 0 560 255" role="img" aria-label="Return versus drawdown scatter plot">
-              <g>
-                <line
-                  v-for="x in [55, 155, 255, 355, 455, 535]"
-                  :key="`x${x}`"
-                  :x1="x"
-                  y1="18"
-                  :x2="x"
-                  y2="215"
-                  class="chart-grid-line"
-                />
-                <line
-                  v-for="y in [18, 67, 116, 165, 215]"
-                  :key="`y${y}`"
-                  x1="55"
-                  :y1="y"
-                  x2="535"
-                  :y2="y"
-                  class="chart-grid-line"
-                />
-              </g>
-              <g>
-                <circle
-                  v-for="point in candidatePoints"
-                  :key="point.rank"
-                  :cx="point.x"
-                  :cy="point.y"
-                  :r="selectedRank === point.rank ? 7 : 4.5"
-                  :fill="selectedRank === point.rank ? '#2699ff' : point.rank === 0 ? '#a9b7ff' : point.eligible ? '#46dd89' : '#72869b'"
-                  :stroke="selectedRank === point.rank ? '#d8eeff' : 'none'"
-                  stroke-width="2"
-                >
-                  <title>{{ point.label }} · P&amp;L {{ number(point.netProfit) }} · DD {{ number(point.drawdown, 1) }}%</title>
-                </circle>
-              </g>
-              <text v-if="!candidatePoints.length" x="295" y="120" text-anchor="middle" class="chart-axis-label">
-                Run or import an optimization report
-              </text>
-              <text x="270" y="247" text-anchor="middle" class="chart-axis-label">
-                Maximum Drawdown
-              </text>
-              <text
-                transform="translate(14,135) rotate(-90)"
-                text-anchor="middle"
-                class="chart-axis-label"
-              >
-                Net Return
-              </text>
-            </svg>
-          </div>
-          <p class="scatter-caption">Up means higher return in the ranking period; left means lower drawdown. Blue marks the selected setup; violet marks the refined setup when another row is selected. Neither point proves out-of-sample performance.</p>
         </section>
       </div>
     </div>
