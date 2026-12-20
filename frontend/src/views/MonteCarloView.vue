@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onActivated, reactive, ref } from 'vue'
+import { computed, onActivated, onDeactivated, reactive, ref } from 'vue'
+import { probability, sameData, useLatestRequest, verifyEvidence, type RiskEnvelope } from '@/services/researchEvidence'
 import { useRouter } from 'vue-router'
 import FieldTooltip from '@/components/FieldTooltip.vue'
 import {
@@ -94,7 +95,7 @@ const selectedCandidate = ref<{
   candidate: Record<string, unknown>
   description: string
   strategy: string
-  fixedCandidateScope?: 'research_period' | 'full_dataset'
+  fixedCandidateScope?: 'research_period' | 'full_dataset' | null
   holdoutEvidence?: HoldoutEvidence | null
   dataset: { symbol: string; timeframe: string; endBeforeUtc?: string | null }
   initialCapital: number
@@ -108,7 +109,7 @@ const activeJob = ref<ResearchJobSnapshot | null>(null)
 const activeReport = ref<unknown>(null)
 const isRunning = ref(false)
 
-const settings = reactive({
+const defaults = {
   sampling: 'Block bootstrap',
   simulations: 100000,
   blockSize: 5,
@@ -117,7 +118,8 @@ const settings = reactive({
   extraCost: 0.05,
   ruinThreshold: 50,
   seed: 42,
-})
+}
+const settings = reactive({ ...defaults })
 
 const summary = reactive<MonteCarloSummary>(emptySummary())
 const fullDatasetSummary = reactive<MonteCarloSummary>(emptySummary())
@@ -129,11 +131,9 @@ const evidence = reactive<EvidenceSummary>({
   fullDatasetTrades: 0,
 })
 const hasFullDatasetComparison = ref(false)
-const fixedCandidateScope = ref<'research_period' | 'full_dataset'>('full_dataset')
+const fixedCandidateScope = ref<'research_period' | 'full_dataset' | null>(null)
 const holdoutEvidence = ref<HoldoutEvidence | null>(null)
-const fixedCandidateScopeLabel = computed(() => fixedCandidateScope.value === 'research_period' ? 'research period' : 'full dataset')
-const candidateIdentity = (sourceJobId: string | undefined, candidate: Record<string, unknown> | undefined) =>
-  JSON.stringify([sourceJobId, candidate ? Object.entries(candidate).sort(([left], [right]) => left.localeCompare(right)) : null])
+const fixedCandidateScopeLabel = computed(() => fixedCandidateScope.value === 'research_period' ? 'research period' : fixedCandidateScope.value === 'full_dataset' ? 'full dataset' : 'unknown period')
 
 const money = (value: number) =>
   new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 }).format(value)
@@ -155,6 +155,7 @@ const drawdownVerdict = computed(() => {
     return 'Substantial simulated loss risk — review required'
   if (fixedCandidateScope.value === 'research_period' && !holdoutEvidence.value)
     return 'Simulation favorable; final validation not established'
+  if (!fixedCandidateScope.value) return 'Simulation favorable; period unknown, final validation not established'
   return 'Favorable under these assumptions'
 })
 
@@ -276,14 +277,77 @@ const applyMonteCarloResult = (
   target.sourceTrades = result.source_trades ?? 0
   target.probabilityOfLoss = result.probability_of_loss ?? 0
   target.probabilityOfRuin = result.probability_of_ruin ?? 0
-  Object.assign(target.netProfit, result.net_profit ?? emptyDistribution())
-  Object.assign(target.drawdown, result.max_drawdown_percent ?? emptyDistribution())
+  target.netProfit = result.net_profit ?? emptyDistribution()
+  target.drawdown = result.max_drawdown_percent ?? emptyDistribution()
   target.netProfitHistogram = result.net_profit_histogram ?? []
   target.drawdownHistogram = result.max_drawdown_percent_histogram ?? []
 }
 
-const applyReport = (text: string, label: string) => {
-  const parsed = JSON.parse(text)
+const beginRequest = useLatestRequest()
+onDeactivated(() => { beginRequest() })
+const originalReport = ref<unknown>(null)
+const verifying = ref(false)
+const riskWarning = ref('')
+
+function resetResults() {
+  Object.assign(summary, emptySummary())
+  Object.assign(fullDatasetSummary, emptySummary())
+  Object.assign(evidence, { primary: 'none', minimumSourceTrades: 30, walkForwardWindows: 0, outOfSampleTrades: 0, fullDatasetTrades: 0 })
+  hasFullDatasetComparison.value = false
+  holdoutEvidence.value = null
+  activeReport.value = null
+  originalReport.value = null
+  activeJob.value = null
+  riskWarning.value = ''
+  reportMessage.value = ''
+}
+
+function usable(result?: MonteCarloReportResult | null) {
+  const distribution = (d?: Distribution) => !!d && [d.minimum, d.p05, d.p50, d.mean, d.p95, d.maximum].every(Number.isFinite)
+    && d.minimum <= d.p05 && d.p05 <= d.p50 && d.p50 <= d.p95 && d.p95 <= d.maximum
+  return !!result && Number.isSafeInteger(result.simulations) && result.simulations! > 0
+    && Number.isSafeInteger(result.source_trades) && result.source_trades! > 0
+    && probability(result.probability_of_loss) && probability(result.probability_of_ruin)
+    && distribution(result.net_profit) && distribution(result.max_drawdown_percent)
+    && result.max_drawdown_percent!.minimum >= 0
+}
+
+const sameSelection = (selection: typeof selectedCandidate.value, source?: RiskEnvelope['reproducibility']) =>
+  !!selection?.sourceResearchJobId && selection.sourceResearchJobId === source?.sourceResearchJobId
+  && !!source.candidate && sameData(selection.candidate, source.candidate)
+  && selection.fixedCandidateScope === source.fixedCandidateScope
+  && selection.initialCapital === source.initialCapital
+  && selection.dataset?.symbol === source.dataset?.symbol && selection.dataset?.timeframe === source.dataset?.timeframe
+
+async function applyReport(text: string, label: string, current: () => boolean) {
+  const original = JSON.parse(text)
+  const body = original?.report ?? original
+  if (!body?.monte_carlo && !body?.walk_forward_monte_carlo) throw new Error('The file contains no Monte Carlo result.')
+  const meta = original?.reproducibility
+  const same = sameSelection(selectedCandidate.value, meta)
+  // Explicit null is a request to clear. Only an omitted field on the same known
+  // candidate can be checked against the previous selection.
+  const claim = meta && Object.hasOwn(meta, 'holdoutEvidence') ? meta.holdoutEvidence
+    : same ? selectedCandidate.value?.holdoutEvidence : null
+  const reported = original?.report?.evidence?.primary
+  const id = original?.job?.id
+  const proof = claim && (!reported || reported === 'walk_forward_oos')
+    ? await verifyEvidence({ candidate: meta?.candidate, sourceResearchJobId: meta?.sourceResearchJobId,
+        dataset: meta?.dataset, initialCapital: meta?.initialCapital, fixedCandidateScope: meta?.fixedCandidateScope,
+        primarySource: meta?.primarySource, holdoutEvidence: claim, monteCarloJobId: id })
+    : null
+  if (!current()) return
+  resetResults()
+  originalReport.value = original
+  // If the holdout is authentic but the risk report is not, display the holdout alone.
+  const parsed = proof?.monteCarloReport ?? JSON.parse(text)
+  const verified = proof?.holdoutEvidence ?? null
+  const missingRisk = !!claim && !proof?.monteCarloReport
+  if (missingRisk) riskWarning.value = verified
+    ? 'Final period verified. The simulation archive is missing or inconsistent. Risk results excluded.'
+    : 'Final period and simulation could not be verified. Original report retained as history.'
+  holdoutEvidence.value = verified
+  if (parsed.reproducibility) parsed.reproducibility.holdoutEvidence = verified
   const report = unwrapResearchReport<{
     monte_carlo?: MonteCarloReportResult | Array<{ parameters?: { params?: Record<string, unknown> } }>
     full_dataset_monte_carlo?: MonteCarloReportResult | null
@@ -298,22 +362,25 @@ const applyReport = (text: string, label: string) => {
   }>(parsed)
 
   const result = (Array.isArray(report.monte_carlo) ? undefined : report.monte_carlo) ?? report.walk_forward_monte_carlo
-  if (!result?.net_profit || !result.max_drawdown_percent) {
-    throw new Error('The file does not contain walk_forward_monte_carlo results.')
-  }
-
-  applyMonteCarloResult(summary, result)
-  if (report.full_dataset_monte_carlo?.net_profit && report.full_dataset_monte_carlo.max_drawdown_percent) {
-    applyMonteCarloResult(fullDatasetSummary, report.full_dataset_monte_carlo)
-    hasFullDatasetComparison.value = true
+  const counts = report.evidence
+  const incomplete = !usable(result) || (counts?.out_of_sample_trades != null && counts.out_of_sample_trades !== result?.source_trades)
+    || (report.full_dataset_monte_carlo != null && (!usable(report.full_dataset_monte_carlo)
+      || (counts?.full_dataset_trades != null && report.full_dataset_monte_carlo.source_trades !== counts.full_dataset_trades)))
+  if (!missingRisk && incomplete) riskWarning.value = 'Incomplete or invalid simulation. Risk results excluded.'
+  if (!riskWarning.value && result) {
+    applyMonteCarloResult(summary, result)
+    if (report.full_dataset_monte_carlo) {
+      applyMonteCarloResult(fullDatasetSummary, report.full_dataset_monte_carlo)
+      hasFullDatasetComparison.value = true
+    }
   } else {
-    applyMonteCarloResult(fullDatasetSummary, {})
-    hasFullDatasetComparison.value = false
+    if (parsed.report) parsed.report = {}
+    else { delete parsed.monte_carlo; delete parsed.walk_forward_monte_carlo; delete parsed.full_dataset_monte_carlo }
   }
   evidence.primary = report.evidence?.primary ?? (
     report.walk_forward_monte_carlo ? 'walk_forward_oos' : 'legacy_full_dataset'
   )
-  evidence.minimumSourceTrades = report.evidence?.minimum_source_trades ?? 30
+  evidence.minimumSourceTrades = Math.max(30, report.evidence?.minimum_source_trades ?? 30)
   evidence.walkForwardWindows = report.evidence?.walk_forward_windows ?? 0
   evidence.outOfSampleTrades = report.evidence?.out_of_sample_trades ?? summary.sourceTrades
   evidence.fullDatasetTrades = report.evidence?.full_dataset_trades
@@ -321,34 +388,31 @@ const applyReport = (text: string, label: string) => {
 
   const reportCandidate = parsed?.reproducibility?.candidate
   const reportScope = parsed?.reproducibility?.fixedCandidateScope
-  fixedCandidateScope.value = reportScope === 'research_period' ? 'research_period' : selectedCandidate.value?.fixedCandidateScope ?? 'full_dataset'
-  const reportHoldout = parsed?.reproducibility?.holdoutEvidence
-  holdoutEvidence.value = reportHoldout && typeof reportHoldout.trades === 'number' && typeof reportHoldout.pnl === 'number'
-    ? reportHoldout as HoldoutEvidence
-    : selectedCandidate.value?.holdoutEvidence ?? null
+  fixedCandidateScope.value = reportScope === 'research_period' || reportScope === 'full_dataset' ? reportScope : null
+  const prior = selectedCandidate.value
+  selectedCandidate.value = null
+  candidateDescription.value = '—'
   const reportDataset = parsed?.reproducibility?.dataset
   const reportCapital = parsed?.reproducibility?.initialCapital
   if (reportCandidate && typeof reportCandidate === 'object') {
     const candidateParams = reportCandidate.params && typeof reportCandidate.params === 'object'
       ? reportCandidate.params as Record<string, unknown>
       : reportCandidate as Record<string, unknown>
-    const sameCandidate = selectedCandidate.value
-      && candidateIdentity(selectedCandidate.value.sourceResearchJobId, selectedCandidate.value.candidate)
-        === candidateIdentity(parsed?.reproducibility?.sourceResearchJobId, reportCandidate)
     selectedCandidate.value = {
       sourceResearchJobId: parsed?.reproducibility?.sourceResearchJobId,
       candidate: reportCandidate,
-      description: sameCandidate ? selectedCandidate.value!.description : describeParameters(candidateParams),
+      description: same ? prior!.description : describeParameters(candidateParams),
       strategy: reportCandidate.strategy === 'sma_crossover' || candidateParams.fast_period != null
         ? 'SMA Crossover' : 'EMA / VWAP',
       fixedCandidateScope: fixedCandidateScope.value,
       holdoutEvidence: holdoutEvidence.value,
       dataset: reportDataset ?? { symbol: '—', timeframe: '—' },
-      initialCapital: Number(reportCapital) || 10000,
+      initialCapital: Number.isFinite(reportCapital) && reportCapital > 0 ? reportCapital : 0,
     }
     candidateDescription.value = selectedCandidate.value.description
   }
 
+  Object.assign(settings, defaults)
   const config = parsed?.reproducibility?.config
   if (config) {
     settings.simulations = config.simulations ?? settings.simulations
@@ -375,7 +439,12 @@ const applyReport = (text: string, label: string) => {
   reportMessage.value = evidence.primary === 'walk_forward_oos'
     ? `${label} loaded. Walk-forward out-of-sample evidence is the primary analysis.`
     : `${label} uses legacy full-dataset evidence. Run Monte Carlo again to generate the OOS comparison.`
+  if (riskWarning.value) reportMessage.value = riskWarning.value
   activeReport.value = parsed
+  if (selectedCandidate.value?.sourceResearchJobId && selectedCandidate.value.initialCapital && selectedCandidate.value.fixedCandidateScope)
+    sessionStorage.setItem('selected-research-candidate', JSON.stringify(selectedCandidate.value))
+  else sessionStorage.removeItem('selected-research-candidate')
+  sessionStorage.setItem('monte-carlo-report', text)
 }
 
 const openReportPicker = () => reportInput.value?.click()
@@ -384,14 +453,16 @@ const importReport = async (event: Event) => {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  const current = beginRequest()
+  verifying.value = true
+  isRunning.value = false
   try {
     const text = await file.text()
-    applyReport(text, file.name)
-    sessionStorage.setItem('monte-carlo-report', text)
-    if (selectedCandidate.value) sessionStorage.setItem('selected-research-candidate', JSON.stringify(selectedCandidate.value))
+    if (current()) await applyReport(text, file.name, current)
   } catch (error) {
-    reportMessage.value = error instanceof Error ? error.message : 'Could not read the report.'
+    if (current()) reportMessage.value = error instanceof Error ? error.message : 'Could not read the report.'
   } finally {
+    if (current()) verifying.value = false
     input.value = ''
   }
 }
@@ -419,6 +490,12 @@ const prepareRun = async () => {
     reportMessage.value = 'Check simulation settings: use a positive simulation count and block size, a non-negative seed and costs, and probabilities between 0 and 100%.'
     return
   }
+  if (verifying.value || isRunning.value) return
+  if (!selectedCandidate.value.fixedCandidateScope || !selectedCandidate.value.initialCapital || !selectedCandidate.value.dataset?.symbol) {
+    reportMessage.value = 'Source period, market or capital missing. Choose a candidate in Optimize.'
+    return
+  }
+  const current = beginRequest()
   isRunning.value = true
   reportLabel.value = 'Running'
   try {
@@ -441,25 +518,30 @@ const prepareRun = async () => {
       dataset: selectedCandidate.value.dataset,
       candidate: selectedCandidate.value.candidate,
       sourceResearchJobId: selectedCandidate.value.sourceResearchJobId,
-      fixedCandidateScope: selectedCandidate.value.fixedCandidateScope ?? 'full_dataset',
+      fixedCandidateScope: selectedCandidate.value.fixedCandidateScope,
       holdoutEvidence: holdoutEvidence.value,
     })
+    if (!current()) return
     activeJob.value = job
     await waitForResearchJob(job.id, (progress) => {
+      if (!current()) return
       activeJob.value = progress
       reportMessage.value = progress.message
     })
-    const report = await getResearchReport(job.id)
-    applyReport(JSON.stringify(report), 'Native Rust report')
-    activeReport.value = report
+    if (!current()) return
+    const report = await getResearchReport<RiskEnvelope>(job.id)
+    if (!current()) return
+    if (report.job?.id !== job.id || !sameSelection(selectedCandidate.value, report.reproducibility)) throw new Error('Unexpected simulation job ID.')
+    await applyReport(JSON.stringify(report), 'Native Rust report', current)
+    if (!current() || riskWarning.value) return
     reportLabel.value = 'Native Rust report'
     reportMessage.value = `Completed and saved as ${job.id}. Primary evidence: ${summary.sourceTrades} OOS trades across ${evidence.walkForwardWindows} windows; supplementary evidence: ${fullDatasetSummary.sourceTrades} ${fixedCandidateScopeLabel.value} trades.`
-    sessionStorage.setItem('monte-carlo-report', JSON.stringify(report))
   } catch (error) {
+    if (!current()) return
     reportLabel.value = 'Failed'
     reportMessage.value = error instanceof Error ? error.message : 'Monte Carlo failed.'
   } finally {
-    isRunning.value = false
+    if (current()) isRunning.value = false
   }
 }
 
@@ -468,72 +550,43 @@ const exportReport = () => {
   downloadResearchReport(activeReport.value, `${activeJob.value?.id ?? 'monte-carlo-report'}.json`)
 }
 
-onActivated(() => {
-  const selection = sessionStorage.getItem('selected-research-candidate')
-  if (!selection) {
-    selectedCandidate.value = null
-    fixedCandidateScope.value = 'full_dataset'
-    holdoutEvidence.value = null
-    candidateDescription.value = '—'
-    Object.assign(summary, emptySummary())
-    Object.assign(fullDatasetSummary, emptySummary())
-    Object.assign(evidence, {
-      primary: 'none', minimumSourceTrades: 30, walkForwardWindows: 0,
-      outOfSampleTrades: 0, fullDatasetTrades: 0,
-    })
-    hasFullDatasetComparison.value = false
-    activeReport.value = null
-    activeJob.value = null
-    reportLabel.value = 'No simulation'
-    reportMessage.value = ''
-    return
-  }
-  if (selection) {
-    try {
-      const nextSelection = JSON.parse(selection) as NonNullable<typeof selectedCandidate.value>
-      const previousIdentity = candidateIdentity(selectedCandidate.value?.sourceResearchJobId, selectedCandidate.value?.candidate)
-      const nextIdentity = candidateIdentity(nextSelection.sourceResearchJobId, nextSelection.candidate)
-      selectedCandidate.value = nextSelection
-      fixedCandidateScope.value = nextSelection.fixedCandidateScope ?? 'full_dataset'
-      holdoutEvidence.value = nextSelection.holdoutEvidence ?? null
-      candidateDescription.value = nextSelection.description
-      if (previousIdentity !== nextIdentity) {
-        Object.assign(summary, emptySummary())
-        Object.assign(fullDatasetSummary, emptySummary())
-        Object.assign(evidence, {
-          primary: 'none', minimumSourceTrades: 30, walkForwardWindows: 0,
-          outOfSampleTrades: 0, fullDatasetTrades: 0,
-        })
-        hasFullDatasetComparison.value = false
-        activeReport.value = null
-        activeJob.value = null
-        reportLabel.value = 'Candidate selected'
-      }
-    } catch {
-      sessionStorage.removeItem('selected-research-candidate')
-    }
-  }
-  const cached = sessionStorage.getItem('monte-carlo-report')
-  if (!cached) return
+onActivated(async () => {
+  const current = beginRequest()
+  verifying.value = true
+  isRunning.value = false
+  resetResults()
+  selectedCandidate.value = null
+  candidateDescription.value = '—'
+  fixedCandidateScope.value = null
+  reportLabel.value = 'No simulation'
   try {
-    const parsed = JSON.parse(cached)
-    const cachedSourceJobId = parsed?.reproducibility?.sourceResearchJobId
-    const cachedCandidate = parsed?.reproducibility?.candidate
-    if (
-      selectedCandidate.value
-      && candidateIdentity(selectedCandidate.value.sourceResearchJobId, selectedCandidate.value.candidate)
-        !== candidateIdentity(cachedSourceJobId, cachedCandidate)
-    ) {
+    const selection = JSON.parse(sessionStorage.getItem('selected-research-candidate') ?? 'null')
+    const cached = sessionStorage.getItem('monte-carlo-report')
+    if (cached) {
+      const saved = JSON.parse(cached)
+      const meta = saved?.reproducibility
+      const sameReport = !selection || (sameSelection(selection, meta)
+        && (!selection.holdoutEvidence || !meta?.holdoutEvidence || selection.holdoutEvidence.jobId === meta.holdoutEvidence.jobId))
+      if (sameReport) {
+        selectedCandidate.value = selection
+        await applyReport(cached, 'Saved Monte Carlo report', current)
+        return
+      }
       sessionStorage.removeItem('monte-carlo-report')
-      reportMessage.value = 'The saved Monte Carlo report belongs to another candidate. Run a fresh simulation for this candidate.'
-      return
     }
-    if (!activeReport.value || (activeReport.value as { job?: { id?: string } }).job?.id !== parsed?.job?.id) {
-      applyReport(cached, 'Saved Monte Carlo report')
-      activeReport.value = parsed
-    }
+    if (!selection) return
+    const proof = await verifyEvidence(selection)
+    if (!current()) return
+    holdoutEvidence.value = proof?.holdoutEvidence ?? null
+    if (selection.holdoutEvidence && !proof) reportMessage.value = 'Final period excluded. The source jobs could not be verified.'
+    selectedCandidate.value = { ...selection, holdoutEvidence: holdoutEvidence.value }
+    fixedCandidateScope.value = selection.fixedCandidateScope ?? null
+    candidateDescription.value = selection.description
+    reportLabel.value = 'Candidate selected'
   } catch {
-    sessionStorage.removeItem('monte-carlo-report')
+    if (current()) reportMessage.value = 'Could not restore the saved simulation. Choose a candidate in Optimize.'
+  } finally {
+    if (current()) verifying.value = false
   }
 })
 </script>
@@ -662,7 +715,7 @@ onActivated(() => {
               <input id="simulation-seed" v-model.number="settings.seed" type="number" min="0" />
               <FieldTooltip label="Seed" text="Initial random seed. Reusing the same seed and settings reproduces the same simulation paths." />
             </div>
-            <button class="research-primary" type="button" :disabled="isRunning || !selectedCandidate || hasInsufficientPreview" @click="prepareRun">
+            <button class="research-primary" type="button" :disabled="verifying || isRunning || !selectedCandidate?.fixedCandidateScope || !selectedCandidate.initialCapital || hasInsufficientPreview" @click="prepareRun">
               {{ isRunning ? 'Running Monte Carlo…' : 'Run Monte Carlo' }}
             </button>
             <input
@@ -678,6 +731,7 @@ onActivated(() => {
             <button class="research-secondary" type="button" :disabled="!activeReport" @click="exportReport">
               Export report
             </button>
+            <button v-if="originalReport && (riskWarning || holdoutEvidence)" class="research-secondary" type="button" @click="downloadResearchReport(originalReport, 'original-monte-carlo.json')">Export original</button>
             <div v-if="activeJob" class="research-summary-line">
               <span>{{ activeJob.stage }}</span>
               <span>{{ activeJob.completed }} / {{ activeJob.total }}</span>
@@ -691,6 +745,7 @@ onActivated(() => {
       </div>
 
       <div class="research-column">
+        <div v-if="verifying || riskWarning" class="research-inline-notice">{{ verifying ? 'Checking the local research archive…' : riskWarning }}</div>
         <div class="kpi-grid">
           <section class="research-card kpi-card">
             <div class="kpi-label">{{ primaryEvidenceLabel }} Median Net P&amp;L</div>

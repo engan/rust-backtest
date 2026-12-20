@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
+import { probability, sameData, useLatestRequest, verifyEvidence, type RiskEnvelope } from '@/services/researchEvidence'
 import { useRouter } from 'vue-router'
 import FieldTooltip from '@/components/FieldTooltip.vue'
 import { saveBacktestHandoff, consumeResearchHandoff } from '@/services/researchHandoff'
@@ -122,11 +123,12 @@ const selectedRank = ref(1)
 const activeJob = ref<ResearchJobSnapshot | null>(null)
 const activeReport = ref<ResearchEnvelope | null>(null)
 const isRunning = ref(false)
-type AutoHoldout = { incumbentPnl?: number; incumbentTrades?: number; method: AutoStopMethod; trades: number; pnl: number; drawdown: number; profitFactor: number; jobId: string }
-type AutoMonte = { jobId: string; sourceTrades: number; p05: number; lossProbability: number; p95Drawdown: number }
+type AutoHoldout = { sourceResearchJobId: string; incumbentPnl?: number; incumbentTrades?: number; method: AutoStopMethod; trades: number; pnl: number; drawdown: number; profitFactor: number; jobId: string }
+type AutoMonte = { sourceResearchJobId: string; jobId: string; sourceTrades: number; p05: number; lossProbability: number; p95Drawdown: number }
 const autoHoldout = ref<AutoHoldout | null>(null)
 const autoMonte = ref<AutoMonte | null>(null)
-const nextPeriod = ref<ResearchEnvelope | null>(null)
+type NextCalibration = ResearchEnvelope & { sourceResearchJobId: string }
+const nextPeriod = ref<NextCalibration | null>(null)
 const parameterDetails = computed(() => {
   const parameters = recommendedAutoSelection.value?.selected_parameters?.params
     ?? selectedCandidateRow.value?.parameters?.params
@@ -173,9 +175,17 @@ const rankedAutoFamilies = computed(() => {
 const compareWithIncumbent = (family: AutoFamilyRun) => {
   const report = family.envelope?.report
   const baseline = report?.incumbent
-  const windows = report?.walk_forward?.windows ?? []
-  if (!report?.final_selection?.confirmation || family.evidence?.compoundedCloseDrawdown == null ||
-      !baseline?.windows || !windows.length || windows.length !== baseline.windows.length) return null
+  const walk = report?.walk_forward
+  const windows = walk?.windows ?? []
+  const pnl = walk?.compounded_out_of_sample_net_profit
+  if (pnl == null || !report?.calibration || !report.final_selection?.confirmation ||
+      report.final_selection.selected_parameters?.params?.sl_tp_method !== family.method ||
+      family.evidence?.oosPnl !== pnl || family.evidence.compoundedCloseDrawdown !== walk?.compounded_close_drawdown_percent ||
+      !family.envelope?.job?.id || !baseline?.windows || windows.length < 2 || windows.length !== baseline.windows.length ||
+      ![pnl, walk?.compounded_close_drawdown_percent, walk?.worst_validation_drawdown_percent,
+        walk?.total_validation_trades, walk?.profitable_windows, baseline.compounded_out_of_sample_net_profit,
+        baseline.compounded_close_drawdown_percent, baseline.worst_validation_drawdown_percent,
+        baseline.total_validation_trades, baseline.profitable_windows].every(Number.isFinite)) return null
   let wins = 0
   for (const [i, window] of windows.entries()) {
     const selected = window.validation_summary?.pnl_total
@@ -183,14 +193,22 @@ const compareWithIncumbent = (family: AutoFamilyRun) => {
     if (selected == null || existing == null || !Number.isFinite(selected) || !Number.isFinite(existing)) return null
     if (selected > existing) wins++
   }
-  return { baseline, total: windows.length, wins }
+  const higherPnl = pnl > baseline.compounded_out_of_sample_net_profit
+  const majorityWins = wins > windows.length / 2
+  return { baseline, total: windows.length, wins, higherPnl, majorityWins }
 }
+const recommendedAutoFamily = computed(() => rankedAutoFamilies.value.find(family => {
+  if (!family.evidence.eligible) return false
+  const comparison = compareWithIncumbent(family)
+  return comparison?.higherPnl && comparison.majorityWins
+}) ?? null)
 const outcome = computed(() => {
   if (isRunning.value) return { title: 'Research in progress', detail: 'The final assessment appears after the independent checks. Intermediate rankings are not a recommendation.' }
   if (!autoFamilies.value.length) return null
   const insufficient = (detail: string) => ({ title: 'Insufficient evidence', detail })
   const keep = (detail: string) => ({ title: 'Keep existing setup', detail })
-  if (autoFamilies.value.some(f => f.status !== 'completed' && f.status !== 'insufficient')) return insufficient('The comparison is incomplete. See the individual method results below.')
+  if (historicalComparison.value) return insufficient('Historical comparison. The saved follow-up results cannot be verified for the current challenger. Run a new comparison before approving a replacement.')
+  if (autoFamilies.value.length !== AUTO_STOP_METHODS.length || autoFamilies.value.some(f => f.status !== 'completed' && f.status !== 'insufficient')) return insufficient('The comparison is incomplete. See the individual method results below.')
   const leader = recommendedAutoFamily.value
   if (!leader) {
     const first = rankedAutoFamilies.value[0]
@@ -204,28 +222,25 @@ const outcome = computed(() => {
         paired.total >= 2 && paired.baseline.profitable_windows >= Math.ceil(paired.total / 2) &&
         rankedAutoFamilies.value.every(f => {
           const comparison = compareWithIncumbent(f)
-          return comparison && f.evidence.oosTrades >= minTrades && comparison.wins <= comparison.total / 2 &&
-            f.evidence.oosPnl <= comparison.baseline.compounded_out_of_sample_net_profit
+          return comparison && f.evidence.oosTrades >= minTrades && !comparison.majorityWins && !comparison.higherPnl
         })) {
       return keep(`The existing setup earned ${number(paired.baseline.compounded_out_of_sample_net_profit)} USDT across ${paired.total} validation windows with ${number(paired.baseline.compounded_close_drawdown_percent, 1)}% combined drawdown. ${autoMethodLabel(first.method)}, the highest-ranked challenger, earned ${number(first.evidence.oosPnl)} USDT and beat it in ${paired.wins}/${paired.total} windows. All four challengers had enough trades to compare.`)
     }
     return insufficient(first
-      ? `No method passed all walk-forward checks. ${autoMethodLabel(first.method)}: ${first.evidence.reason}.`
+      ? 'No challenger qualified. The walk-forward evidence is incomplete or gives a mixed comparison with the existing setup.'
       : 'No method produced enough training evidence. See the individual results below.')
   }
   const paired = compareWithIncumbent(leader)
   if (!paired) return insufficient('Run a new comparison with continuous drawdown and complete matching validation periods.')
   const { baseline, wins, total } = paired
   const comparison = `${autoMethodLabel(leader.method)} beat the existing setup in ${wins}/${total} windows. Walk-forward P&L was ${number(leader.evidence.oosPnl)} versus ${number(baseline.compounded_out_of_sample_net_profit)} USDT. Drawdown on the combined equity curve was ${number(leader.evidence.compoundedCloseDrawdown!, 1)}%.`
-  if (leader.evidence.oosPnl <= baseline.compounded_out_of_sample_net_profit || wins <= total / 2) return keep(comparison)
   const h = autoHoldout.value
-  if (!h || h.incumbentPnl == null || h.incumbentTrades == null) return insufficient(`${comparison} The final comparison is missing.`)
+  if (!h || h.incumbentPnl == null || ![h.incumbentPnl, h.incumbentTrades, h.pnl, h.trades, h.drawdown].every(Number.isFinite)) return insufficient(`${comparison} The final comparison is missing.`)
   if (h.pnl <= 0 || h.pnl <= h.incumbentPnl || h.drawdown > (autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown)) return keep(`${comparison} Final-period P&L was ${number(h.pnl)} versus ${number(h.incumbentPnl)} USDT, with ${number(h.drawdown, 1)}% drawdown.`)
-  if (h.trades < 30 || !autoMonte.value) return insufficient(`${comparison} The final period has ${h.trades} closed trades. The assessment requires 30 and a completed Monte Carlo stress test.`)
+  if (h.trades < 30 || !autoMonte.value || ![autoMonte.value.lossProbability, autoMonte.value.p95Drawdown].every(Number.isFinite)) return insufficient(`${comparison} The final period has ${h.trades} closed trades. The assessment requires 30 and a completed Monte Carlo stress test.`)
   if (autoMonte.value.lossProbability >= 0.5 || autoMonte.value.p95Drawdown > (autoMarket.value?.assessmentMaxDrawdown ?? validation.maximumDrawdown)) return keep(`${comparison} Simulated loss frequency was ${number(autoMonte.value.lossProbability * 100, 1)}%, with ${number(autoMonte.value.p95Drawdown, 1)}% drawdown at the 95th percentile.`)
   return { title: 'New setup performed better within your risk limits', detail: `${comparison} Final-period P&L was ${number(h.pnl)} versus ${number(h.incumbentPnl)} USDT. This verdict applies to the tested setup.` }
 })
-const recommendedAutoFamily = computed(() => rankedAutoFamilies.value.find((family) => family.evidence.eligible) ?? null)
 const autoCandidateTotal = computed(() => {
   try { return createAutoFamilyGrids(setup.strategy, baseParams.value, setup.searchBudget).reduce((sum, family) => sum + family.candidateCount, 0) }
   catch { return 0 }
@@ -242,6 +257,13 @@ const setup = reactive({
 })
 
 const autoMarket = ref<(typeof setup & { actualHistory?: string; assessmentMaxDrawdown?: number; assessmentMinimumTrades?: number }) | null>(null)
+const comparisonSchema = 'rust-backtest-auto-comparison-v3'
+type AutoComparison = {
+  schemaVersion: string; selectedMethod?: AutoStopMethod | null; market?: typeof autoMarket.value
+  families: AutoFamilyRun[]; holdout?: AutoHoldout | null; monteCarlo?: AutoMonte | null
+  nextPeriod?: NextCalibration | null; verdictLabel?: string; verdictMessage?: string
+}
+const historicalComparison = ref<AutoComparison | null>(null)
 
 const execution = reactive({
   initialCapital: 10000,
@@ -505,6 +527,9 @@ const cacheSelectedCandidate = () => {
     : null
   if ((!selected && !refined?.selected_parameters) || !activeReport.value) return
   const parameters = refined?.selected_parameters ?? selected!.parameters
+  const market = researchMode.value === 'automatic' ? autoMarket.value : null
+  const dataset = activeReport.value.reproducibility?.dataset
+  const endBefore = market?.endBefore ?? dataset?.endBeforeUtc ?? setup.endBefore
   const description = refined?.selected_parameters
     ? describeParameters(refined.selected_parameters.params ?? {})
     : selected!.label
@@ -516,7 +541,8 @@ const cacheSelectedCandidate = () => {
       description,
       strategy: setup.strategy,
       fixedCandidateScope: researchMode.value === 'automatic' ? 'research_period' : 'full_dataset',
-      dataset: { symbol: setup.symbol, timeframe: setup.timeframe, endBeforeUtc: setup.endBefore || null },
+      dataset: { symbol: dataset?.symbol ?? setup.symbol, timeframe: dataset?.timeframe ?? setup.timeframe,
+        endBeforeUtc: endBefore || null },
       initialCapital: activeReport.value.reproducibility?.initialCapital ?? execution.initialCapital,
       evidencePreview: {
         fullDatasetTrades: refined?.summary?.total_trades ?? selected?.fullDatasetTrades ?? 0,
@@ -524,7 +550,8 @@ const cacheSelectedCandidate = () => {
         walkForwardWindows: activeReport.value.report?.walk_forward?.windows?.length ?? 0,
         selectedWindows: selected?.selectedWindows ?? 0,
       },
-      holdoutEvidence: researchMode.value === 'automatic' && selectedRank.value === 0 && selectedAutoMethod.value === autoHoldout.value?.method
+      holdoutEvidence: researchMode.value === 'automatic' && selectedRank.value === 0 && autoHoldout.value &&
+        selectedAutoMethod.value === autoHoldout.value.method && activeReport.value.job?.id === autoHoldout.value.sourceResearchJobId
         ? autoHoldout.value : null,
     }),
   )
@@ -579,37 +606,25 @@ const cacheResearchReport = (value: unknown) => {
   }
 }
 
-const compactCalibration = (envelope: ResearchEnvelope | null) => envelope ? {
+const compactEnvelope = <T extends ResearchEnvelope>(envelope: T) => ({
   ...envelope,
   report: { ...envelope.report, optimization: { ...envelope.report?.optimization,
     evaluations: envelope.report?.optimization?.evaluations?.slice(0, 10) } },
-} : null
+})
+
+const comparisonBundle = (compact: boolean): AutoComparison => historicalComparison.value ?? ({
+  schemaVersion: comparisonSchema, selectedMethod: selectedAutoMethod.value, market: autoMarket.value,
+  holdout: autoHoldout.value, monteCarlo: autoMonte.value,
+  nextPeriod: compact && nextPeriod.value ? compactEnvelope(nextPeriod.value) : nextPeriod.value,
+  verdictLabel: reportLabel.value, verdictMessage: reportMessage.value,
+  families: compact ? autoFamilies.value.map(family => ({
+    ...family, envelope: family.envelope && compactEnvelope(family.envelope),
+  })) : autoFamilies.value,
+})
 
 const cacheAutoComparison = () => {
   try {
-    sessionStorage.setItem('auto-research-comparison', JSON.stringify({
-      schemaVersion: 'rust-backtest-auto-comparison-v2',
-      selectedMethod: selectedAutoMethod.value,
-      market: autoMarket.value,
-      holdout: autoHoldout.value,
-      monteCarlo: autoMonte.value,
-      nextPeriod: compactCalibration(nextPeriod.value),
-      verdictLabel: reportLabel.value,
-      verdictMessage: reportMessage.value,
-      families: autoFamilies.value.map((family) => ({
-        ...family,
-        envelope: family.envelope ? {
-          ...family.envelope,
-          report: {
-            ...family.envelope.report,
-            optimization: {
-              ...family.envelope.report?.optimization,
-              evaluations: family.envelope.report?.optimization?.evaluations?.slice(0, 10),
-            },
-          },
-        } : undefined,
-      })),
-    }))
+    sessionStorage.setItem('auto-research-comparison', JSON.stringify(originalComparison.value ?? comparisonBundle(true)))
   } catch {
     sessionStorage.removeItem('auto-research-comparison')
   }
@@ -628,41 +643,152 @@ const showAutoFamily = (method: AutoStopMethod) => {
   cacheAutoComparison()
 }
 
-const restoreAutoComparison = (value: unknown): boolean => {
-  const bundle = value as { schemaVersion?: string; selectedMethod?: AutoStopMethod; market?: typeof setup; families?: AutoFamilyRun[]; nextPeriod?: ResearchEnvelope; holdout?: AutoHoldout; monteCarlo?: AutoMonte; verdictLabel?: string; verdictMessage?: string }
-  if (!['rust-backtest-auto-comparison-v1', 'rust-backtest-auto-comparison-v2'].includes(bundle?.schemaVersion ?? '') || !Array.isArray(bundle.families)) return false
-  const restored = bundle.families.filter((family) => AUTO_STOP_METHODS.includes(family.method))
-  const firstReport = restored.find((family) => family.envelope)?.envelope
-  if (firstReport?.reproducibility?.parameterGrid?.base?.strategy === 'sma_crossover') setup.strategy = 'SMA Crossover'
-  else if (firstReport) setup.strategy = 'EMA / VWAP'
-  autoMarket.value = bundle.market ?? null
-  autoFamilies.value = restored
-  autoHoldout.value = bundle.holdout ?? null
-  autoMonte.value = bundle.monteCarlo ?? null
-  nextPeriod.value = bundle.nextPeriod ?? null
+const beginRequest = useLatestRequest()
+
+// A Backtest handoff can supersede a job while Rust is still computing.
+// Only the current request may advance to another stage or publish results.
+async function receiveJob<T extends { job?: { id?: string } } = ResearchEnvelope>(
+  job: ResearchJobSnapshot, current: () => boolean, progress?: (job: ResearchJobSnapshot) => void,
+): Promise<T | null> {
+  if (!current()) return null
+  activeJob.value = job
+  await waitForResearchJob(job.id, update => {
+    if (!current()) return
+    activeJob.value = update
+    progress?.(update)
+  })
+  if (!current()) return null
+  const report = await getResearchReport<T>(job.id)
+  if (!current()) return null
+  if (report?.job?.id !== job.id) throw new Error('The response belongs to a different research job.')
+  return report
+}
+
+const automaticSimulation = {
+  simulations: 100000, seed: 42, sampling: { mode: 'block_bootstrap', block_size: 5 },
+  skip_probability: 0.15, pnl_jitter_fraction: 0.2,
+  max_additional_cost_per_trade: 0.05, ruin_equity_percent_of_initial: 50,
+} as const
+const verifiedMonte = ref<RiskEnvelope | null>(null)
+const archiveNotice = ref('')
+const originalComparison = ref<AutoComparison | null>(null)
+
+const riskSummary = (report: RiskEnvelope | undefined, jobId: string, sourceResearchJobId: string, count: number): AutoMonte | null => {
+  const risk = report?.report?.monte_carlo
+  if (report?.job?.id !== jobId || !risk || !Number.isSafeInteger(count) || count < 30 || risk.source_trades !== count
+    || !probability(risk.probability_of_loss) || !Number.isFinite(risk.net_profit?.p05)
+    || !Number.isFinite(risk.max_drawdown_percent?.p95) || risk.max_drawdown_percent!.p95! < 0) return null
+  return { jobId, sourceResearchJobId, sourceTrades: count, p05: risk.net_profit!.p05!,
+    lossProbability: risk.probability_of_loss, p95Drawdown: risk.max_drawdown_percent!.p95! }
+}
+
+// The file supplies job IDs. Rebuild the OOS ranking from the archived family reports,
+// then apply exactly the same incumbent comparison used by a live run.
+const restoreAutoComparison = async (value: unknown, current: () => boolean): Promise<boolean> => {
+  const bundle = value as AutoComparison
+  if (!['rust-backtest-auto-comparison-v1', 'rust-backtest-auto-comparison-v2', comparisonSchema].includes(bundle?.schemaVersion) || !Array.isArray(bundle.families)) return false
+  const restored = bundle.families.filter(family => AUTO_STOP_METHODS.includes(family.method))
+  const h = bundle.holdout
+  const source = restored.find(f => f.envelope?.job?.id === h?.sourceResearchJobId && f.method === h?.method)?.envelope
+  const hasFollowUp = !!(h || bundle.monteCarlo || bundle.nextPeriod)
+  const market = bundle.market
+  const completed = restored.filter(f => f.status === 'completed')
+  const ids = completed.map(f => f.envelope?.job?.id ?? '')
+  const verified = bundle.schemaVersion === comparisonSchema && h && source && market && ids.every(Boolean)
+    && restored.length === AUTO_STOP_METHODS.length && new Set(restored.map(f => f.method)).size === AUTO_STOP_METHODS.length
+    ? await verifyEvidence<ResearchEnvelope>({
+        sourceResearchJobId: h.sourceResearchJobId, candidate: source.report?.final_selection?.selected_parameters,
+        dataset: { symbol: market.symbol, timeframe: market.timeframe }, initialCapital: source.reproducibility?.initialCapital,
+        fixedCandidateScope: 'research_period', holdoutEvidence: h, comparisonMethod: h.method,
+        researchJobIds: ids, monteCarloJobId: bundle.monteCarlo?.sourceResearchJobId === h.sourceResearchJobId ? bundle.monteCarlo.jobId : undefined,
+        nextPeriodJobId: bundle.nextPeriod?.sourceResearchJobId === h.sourceResearchJobId ? bundle.nextPeriod.job?.id : undefined,
+      }) : null
+  if (!current()) return true
+  const reports = verified?.researchReports
+  const archived = reports?.find(r => r.job?.id === h?.sourceResearchJobId)
+  const metadata = archived?.reproducibility
+  const base = metadata?.parameterGrid?.base
+  const limits = metadata?.plan?.optimization
+  const fp = verified?.fingerprint
+  const available = verified?.dataset
+  const min = limits?.min_trades
+  const max = limits?.max_drawdown_percent
+  const matches = verified && metadata && archived && market && fp && available && reports && h
+    && available.symbol === market.symbol && available.timeframe === market.timeframe
+    && (!market.endBefore || closedCandleCutoff(Date.parse(market.endBefore.replace(/Z$/, '') + 'Z'), market.timeframe) === Date.parse(available.endBeforeUtc + 'Z'))
+    && market.strategy === (base?.strategy === 'sma_crossover' ? 'SMA Crossover' : 'EMA / VWAP')
+    && min != null && max != null && min === market.assessmentMinimumTrades && max === market.assessmentMaxDrawdown
+    && reports.length === completed.length && completed.length === AUTO_STOP_METHODS.length && completed.every(f => {
+      const r = reports.find(row => row.job?.id === f.envelope?.job?.id)
+      return r?.reproducibility?.parameterGrid?.base?.params?.sl_tp_method === f.method
+        && r.reproducibility.evaluatedCandidates === f.candidateCount && r.report?.walk_forward?.windows?.length
+        && r.report.final_selection?.selected_parameters?.params?.sl_tp_method === f.method
+    })
+
+  originalComparison.value = bundle
+  autoHoldout.value = null
+  autoMonte.value = null
+  verifiedMonte.value = null
+  nextPeriod.value = null
+  archiveNotice.value = ''
+  activeReport.value = null
+  candidates.value = []
+  selectedAutoMethod.value = null
+  sessionStorage.removeItem('monte-carlo-report')
+  sessionStorage.removeItem('selected-research-candidate')
+  sessionStorage.removeItem('research-report')
   researchMode.value = 'automatic'
-  const chosen = autoFamilies.value.find((family) => family.method === bundle.selectedMethod && family.envelope)
-    ?? rankedAutoFamilies.value.find((family) => family.envelope)
+  const firstReport = restored.find(f => f.envelope)?.envelope
+  const dataset = firstReport?.reproducibility?.dataset
+  setup.strategy = firstReport?.reproducibility?.parameterGrid?.base?.strategy === 'sma_crossover' ? 'SMA Crossover' : 'EMA / VWAP'
+  autoMarket.value = market ? { ...market, strategy: setup.strategy, symbol: dataset?.symbol ?? market.symbol,
+    timeframe: dataset?.timeframe ?? market.timeframe } : null
+  autoFamilies.value = restored.map(f => {
+    const r = matches && f.status === 'completed' ? reports!.find(row => row.job?.id === f.envelope?.job?.id) : f.envelope
+    const plan = r?.reproducibility?.plan?.optimization
+    const walk = r?.report?.walk_forward
+    return { ...f, envelope: r, evidence: walk && f.status === 'completed'
+      ? assessAutoFamily(f.method, f.candidateCount, walk, r?.reproducibility?.initialCapital ?? 0,
+        plan?.min_trades ?? market?.assessmentMinimumTrades ?? validation.minimumTrades,
+        plan?.max_drawdown_percent ?? market?.assessmentMaxDrawdown ?? validation.maximumDrawdown)
+      : undefined }
+  })
+  const challenger = recommendedAutoFamily.value
+  if (matches && verified && h && market && fp && challenger?.envelope?.job?.id === h.sourceResearchJobId && challenger?.method === h.method) {
+    // Dataset is the requested limit. Only the archived fingerprint establishes the actual coverage.
+    const requested = Number.isSafeInteger(market.dataset) && market.dataset >= fp.bars ? market.dataset : fp.bars
+    autoMarket.value = { ...market, dataset: requested, endBefore: available!.endBeforeUtc ?? '',
+      actualHistory: `${fp.bars.toLocaleString()} archived closed candles: ${new Date(fp.firstTimestamp).toISOString()} – ${new Date(fp.lastTimestamp).toISOString()}. Requested ${requested.toLocaleString()}.` }
+    const { sourceResearchJobId, method } = h
+    const reference = verified.referenceStatus === 'verified' && Number.isFinite(verified.incumbentPnl)
+      && Number.isSafeInteger(verified.incumbentTrades) && verified.incumbentTrades! >= 0
+    autoHoldout.value = { ...verified.holdoutEvidence, sourceResearchJobId, method,
+      incumbentPnl: reference ? verified.incumbentPnl : undefined, incumbentTrades: reference ? verified.incumbentTrades : undefined }
+    if (bundle.monteCarlo && sameData(verified.monteCarloReport?.reproducibility?.config, automaticSimulation)) {
+      autoMonte.value = riskSummary(verified.monteCarloReport, bundle.monteCarlo.jobId, sourceResearchJobId, challenger.evidence.oosTrades)
+      if (autoMonte.value) verifiedMonte.value = verified.monteCarloReport!
+    }
+    if (verified.nextStatus === 'verified' && verified.nextPeriod?.job?.id && verified.nextPeriod.job.id === bundle.nextPeriod?.job?.id)
+      nextPeriod.value = { ...verified.nextPeriod, sourceResearchJobId }
+    archiveNotice.value = [!reference && 'Incumbent result unavailable.', bundle.monteCarlo && !autoMonte.value && 'Monte Carlo risk could not be verified.',
+      bundle.nextPeriod && !nextPeriod.value && 'Next-period setup could not be verified.'].filter(Boolean).join(' ')
+  }
+  historicalComparison.value = hasFollowUp && !autoHoldout.value ? bundle : null
+  const chosen = autoFamilies.value.find(f => f.method === bundle.selectedMethod && f.envelope) ?? rankedAutoFamilies.value[0]
   if (chosen) showAutoFamily(chosen.method)
-  if (bundle.verdictLabel) reportLabel.value = bundle.verdictLabel
-  if (bundle.verdictMessage) reportMessage.value = bundle.verdictMessage
-  if (bundle.verdictLabel || bundle.verdictMessage) cacheAutoComparison()
+  reportLabel.value = historicalComparison.value ? 'Historical comparison'
+    : autoHoldout.value ? autoHoldout.value.pnl <= 0 ? 'Holdout needs review' : autoHoldout.value.trades < 30 ? 'Limited holdout' : 'Verified holdout'
+    : 'Saved comparison'
+  reportMessage.value = historicalComparison.value ? 'Follow-up evidence unavailable or inconsistent. Original results are preserved for export.'
+    : autoHoldout.value ? 'Final period checked against the local Rust archive.' : 'Saved research results. No final period verified.'
+  cacheAutoComparison()
   return true
 }
+const exportOriginal = () => downloadResearchReport(originalComparison.value, 'original-comparison.json')
 
 const exportAutoComparison = () => {
   if (!autoFamilies.value.length) return
-  downloadResearchReport({
-    schemaVersion: 'rust-backtest-auto-comparison-v2',
-    selectedMethod: selectedAutoMethod.value,
-    market: autoMarket.value,
-    holdout: autoHoldout.value,
-    monteCarlo: autoMonte.value,
-    nextPeriod: nextPeriod.value,
-    verdictLabel: reportLabel.value,
-    verdictMessage: reportMessage.value,
-    families: autoFamilies.value,
-  }, `auto-comparison-${setup.symbol}-${setup.timeframe}.json`)
+  downloadResearchReport(comparisonBundle(false), `auto-comparison-${setup.symbol}-${setup.timeframe}.json`)
 }
 
 const openReportPicker = () => reportInput.value?.click()
@@ -670,12 +796,24 @@ const openReportPicker = () => reportInput.value?.click()
 const importReport = async (event: Event) => {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
-  if (!file) return
+  if (!file || isRunning.value) return
+  const current = beginRequest()
 
   try {
     const text = await file.text()
     const parsed = JSON.parse(text)
-    if (!restoreAutoComparison(parsed)) {
+    if (!current()) return
+    const restored = await restoreAutoComparison(parsed, current)
+    if (!current()) return
+    if (!restored) {
+      originalComparison.value = null
+      historicalComparison.value = null
+      autoHoldout.value = null
+      autoMonte.value = null
+      verifiedMonte.value = null
+      nextPeriod.value = null
+      archiveNotice.value = ''
+      sessionStorage.removeItem('monte-carlo-report')
       researchMode.value = 'manual'
       autoFamilies.value = []
       selectedAutoMethod.value = null
@@ -683,9 +821,9 @@ const importReport = async (event: Event) => {
       applyReport(parsed, 'Imported report')
       cacheResearchReport(parsed)
     }
-    reportMessage.value = `${file.name} loaded successfully.`
+    if (!historicalComparison.value || researchMode.value === 'manual') reportMessage.value = `${file.name} loaded successfully.`
   } catch (error) {
-    reportMessage.value = error instanceof Error ? error.message : 'Could not read the report.'
+    if (current()) reportMessage.value = error instanceof Error ? error.message : 'Could not read the report.'
   } finally {
     input.value = ''
   }
@@ -764,7 +902,6 @@ const runAutomaticResearch = async () => {
   }
 
   const currentSetup = { ...setup }
-  autoMarket.value = { ...setup, assessmentMaxDrawdown: validation.maximumDrawdown, assessmentMinimumTrades: validation.minimumTrades }
   const incumbent = { strategy: setup.strategy === 'EMA / VWAP' ? 'ema_vwap' : 'sma_crossover', params: JSON.parse(JSON.stringify(baseParams.value)) }
   const currentExecution = { ...execution }
   const currentValidation = { ...validation, method: 'Rolling walk-forward' }
@@ -776,9 +913,15 @@ const runAutomaticResearch = async () => {
     reportMessage.value = 'Automatic comparison requires Step to be at least Validate, so OOS windows do not overlap and count the same trades twice.'
     return
   }
+  const current = beginRequest()
+  autoMarket.value = { ...setup, assessmentMaxDrawdown: validation.maximumDrawdown, assessmentMinimumTrades: validation.minimumTrades }
+  originalComparison.value = null
+  archiveNotice.value = ''
+  verifiedMonte.value = null
   isRunning.value = true
   researchMode.value = 'automatic'
   autoWorkflowStage.value = 'Loading market data'
+  historicalComparison.value = null
   autoHoldout.value = null
   autoMonte.value = null
   nextPeriod.value = null
@@ -799,16 +942,20 @@ const runAutomaticResearch = async () => {
       throw new Error('The local Rust research service is unavailable on port 8787. Start npm run dev:research and retry.')
     })
     const endTime = closedCandleCutoff(currentSetup.endBefore ? Date.parse(`${currentSetup.endBefore}Z`) : Date.now(), currentSetup.timeframe)
+    if (!current()) return
     const [klines, filters] = await Promise.all([
       fetchBinanceKlines(currentSetup.symbol, currentSetup.timeframe, currentSetup.dataset, endTime),
       fetchSymbolFilters(currentSetup.symbol),
     ])
+    if (!current()) return
     if (autoMarket.value && klines.length) autoMarket.value.actualHistory = `${klines.length.toLocaleString()} closed candles available: ${new Date(klines[0]!.timestamp).toISOString()} – ${new Date(klines[klines.length - 1]!.timestamp).toISOString()}. Requested ${currentSetup.dataset.toLocaleString()}.`
     const minimumBars = trainBars + 2 * validateBars + stepBars
     if (klines.length < minimumBars) {
       throw new Error(`The dataset has ${number(klines.length)} candles; at least ${number(minimumBars)} are needed for two walk-forward windows and a separate final holdout. Increase Dataset or shorten the windows.`)
     }
     const researchKlines = klines.slice(0, -validateBars)
+    const finalCutoff = new Date(endTime).toISOString().slice(0, 19)
+    if (autoMarket.value && currentSetup.endBefore) autoMarket.value.endBefore = finalCutoff
     const holdoutKlines = klines.slice(-validateBars)
     const largestWarmup = Math.max(...grids.map((family) => {
       const params = family.parameterGrid.base.params
@@ -849,13 +996,11 @@ const runAutomaticResearch = async () => {
       reportMessage.value = `Testing ${autoMethodLabel(family.method)} (${index + 1}/4)…`
       try {
         const job = await createResearchJob({ ...commonRequest, parameterGrid: family.parameterGrid })
-        activeJob.value = job
-        await waitForResearchJob(job.id, (progress) => {
-          activeJob.value = progress
+        const envelope = await receiveJob(job, current, progress => {
           autoWorkflowStage.value = `${autoMethodLabel(family.method)} · ${progress.stage.replaceAll('_', ' ')}`
           reportMessage.value = `${autoMethodLabel(family.method)}: ${progress.message}`
         })
-        const envelope = await getResearchReport<ResearchEnvelope>(job.id)
+        if (!envelope) return
         const walkForward = envelope.report?.walk_forward
         if (!walkForward?.windows?.length) throw new Error('The native report has no complete walk-forward windows.')
         if (!envelope.report?.calibration || !envelope.report.final_selection?.confirmation) throw new Error('The Rust research service needs updating. Restart npm run dev to enable recent calibration and neighborhood checks.')
@@ -863,20 +1008,21 @@ const runAutomaticResearch = async () => {
           currentExecution.initialCapital, currentValidation.minimumTrades, currentValidation.maximumDrawdown)
         autoFamilies.value[index] = { method: family.method, candidateCount: family.candidateCount, status: 'completed', evidence, envelope }
       } catch (error) {
+        if (!current()) return
         const reason = error instanceof Error ? error.message : 'Research job failed.'
         const status = reason.includes('Insufficient training evidence') ? 'insufficient' : 'failed'
         autoFamilies.value[index] = { method: family.method, candidateCount: family.candidateCount, status, error: reason }
       }
       cacheAutoComparison()
     }
-    const first = recommendedAutoFamily.value ?? rankedAutoFamilies.value[0]
+    const leader = recommendedAutoFamily.value
+    const first = leader ?? rankedAutoFamilies.value[0]
     if (first) showAutoFamily(first.method)
-    if (!recommendedAutoFamily.value) {
-      reportLabel.value = 'No robust candidate'
-      reportMessage.value = 'No method passed the walk-forward evidence checks. Inspect the methods; no final holdout or Monte Carlo recommendation was made.'
+    if (!leader) {
+      reportLabel.value = 'No qualifying challenger'
+      reportMessage.value = 'No method qualified to challenge the existing setup. The final holdout remains unused and automatic Monte Carlo was skipped.'
       autoWorkflowStage.value = 'Needs review'
     } else {
-      const leader = recommendedAutoFamily.value
       const selected = leader.envelope?.report?.final_selection
       const selectedParams = selected?.selected_parameters
       const sourceJobId = leader.envelope?.job?.id
@@ -895,14 +1041,20 @@ const runAutomaticResearch = async () => {
         },
         dataset: { symbol: currentSetup.symbol, timeframe: currentSetup.timeframe, endBeforeUtc: new Date(endTime).toISOString().slice(0, 19), requestedBars: validateBars },
       })
-      activeJob.value = holdoutJob
-      await waitForResearchJob(holdoutJob.id, (progress) => { activeJob.value = progress })
-      const holdoutReport = await getResearchReport<ResearchEnvelope>(holdoutJob.id)
-      const holdoutSummary = holdoutReport.report?.optimization?.evaluations?.find((row) => row.candidate_index === 0)?.summary
-      const incumbentSummary = holdoutReport.report?.optimization?.evaluations?.find((row) => row.candidate_index === 1)?.summary
-      if (!holdoutSummary) throw new Error('The final holdout report has no candidate summary.')
+      const holdoutReport = await receiveJob(holdoutJob, current)
+      if (!holdoutReport) return
+      const rows = holdoutReport.report?.optimization?.evaluations ?? []
+      const selectedRows = rows.filter(row => row.candidate_index === 0)
+      const references = rows.filter(row => row.candidate_index === 1)
+      const holdoutSummary = selectedRows.length === 1 && sameData(selectedRows[0]?.parameters, selectedParams)
+        ? selectedRows[0]?.summary : undefined
+      const incumbentSummary = references.length === 1 && sameData(references[0]?.parameters, incumbent)
+        ? references[0]?.summary : undefined
+      if (!holdoutSummary || !Number.isSafeInteger(holdoutSummary.total_trades) || holdoutSummary.total_trades! < 0 || ![holdoutSummary.total_trades, holdoutSummary.net_profit, holdoutSummary.max_drawdown_percent].every(Number.isFinite)) {
+        throw new Error('The final holdout report has no complete candidate summary.')
+      }
       autoHoldout.value = {
-        method: leader.method, jobId: holdoutJob.id,
+        method: leader.method, jobId: holdoutJob.id, sourceResearchJobId: sourceJobId,
         incumbentPnl: incumbentSummary?.net_profit, incumbentTrades: incumbentSummary?.total_trades,
         trades: holdoutSummary.total_trades ?? 0,
         pnl: holdoutSummary.net_profit ?? 0,
@@ -921,32 +1073,22 @@ const runAutomaticResearch = async () => {
         reportMessage.value = 'Running Monte Carlo on the walk-forward selection and refined final candidate…'
         const monteJob = await createMonteCarloJob({
           closedTradePnls: [], initialCapital: currentExecution.initialCapital,
-          config: {
-            simulations: 100000, seed: 42, sampling: { mode: 'block_bootstrap', block_size: 5 },
-            skip_probability: 0.15, pnl_jitter_fraction: 0.2,
-            max_additional_cost_per_trade: 0.05, ruin_equity_percent_of_initial: 50,
-          },
-          dataset: { symbol: currentSetup.symbol, timeframe: currentSetup.timeframe, endBeforeUtc: currentSetup.endBefore || null },
+          config: automaticSimulation,
+          dataset: { symbol: currentSetup.symbol, timeframe: currentSetup.timeframe, endBeforeUtc: currentSetup.endBefore ? finalCutoff : null },
           candidate: selectedParams, sourceResearchJobId: sourceJobId,
           fixedCandidateScope: 'research_period',
           holdoutEvidence: autoHoldout.value,
         })
-        activeJob.value = monteJob
-        await waitForResearchJob(monteJob.id, (progress) => {
-          activeJob.value = progress
-          reportMessage.value = progress.message
-        })
-        const monteReport = await getResearchReport<{ report?: { monte_carlo?: { source_trades?: number; probability_of_loss?: number; net_profit?: { p05?: number }; max_drawdown_percent?: { p95?: number } } } }>(monteJob.id)
-        const monte = monteReport.report?.monte_carlo
-        if (!monte || !Number.isFinite(monte.probability_of_loss) || !Number.isFinite(monte.max_drawdown_percent?.p95) || !Number.isFinite(monte.net_profit?.p05) || !monte.source_trades) {
-          throw new Error('The Monte Carlo report is missing trade or risk evidence.')
-        }
-        autoMonte.value = {
-          jobId: monteJob.id, sourceTrades: monte.source_trades ?? 0,
-          p05: monte.net_profit?.p05 ?? 0,
-          lossProbability: monte.probability_of_loss ?? 0,
-          p95Drawdown: monte.max_drawdown_percent?.p95 ?? 0,
-        }
+        const monteReport = await receiveJob<RiskEnvelope>(monteJob, current, progress => { reportMessage.value = progress.message })
+        if (!monteReport) return
+        const meta = monteReport.reproducibility
+        if (meta?.sourceResearchJobId !== sourceJobId || meta.holdoutEvidence?.jobId !== holdoutJob.id
+          || !sameData(meta.candidate, selectedParams) || meta.primarySource !== 'walk_forward_oos'
+          || meta.dataset?.symbol !== currentSetup.symbol || meta.dataset.timeframe !== currentSetup.timeframe
+          || !sameData(meta.config, automaticSimulation)) throw new Error('Monte Carlo evidence does not match the selected setup.')
+        autoMonte.value = riskSummary(monteReport, monteJob.id, sourceJobId, closedOosTrades)
+        if (!autoMonte.value) throw new Error('The Monte Carlo report is missing trade or risk evidence.')
+        verifiedMonte.value = monteReport
         sessionStorage.setItem('monte-carlo-report', JSON.stringify(monteReport))
         cacheAutoComparison()
         reportLabel.value = autoHoldout.value.pnl <= 0 ? 'Holdout needs review' : autoHoldout.value.trades < 30 ? 'Limited holdout' : 'Research run complete'
@@ -963,20 +1105,24 @@ const runAutomaticResearch = async () => {
         dataset: { symbol: currentSetup.symbol, timeframe: currentSetup.timeframe,
           endBeforeUtc: new Date(endTime).toISOString().slice(0, 19), requestedBars: nextBars.length },
       })
-      await waitForResearchJob(nextJob.id, (progress) => { activeJob.value = progress })
-      nextPeriod.value = await getResearchReport<ResearchEnvelope>(nextJob.id)
+      const latest = await receiveJob(nextJob, current)
+      if (!latest) return
+      if (latest.report?.final_selection?.selected_parameters?.params?.sl_tp_method !== leader.method)
+        throw new Error('The new calibration belongs to a different method.')
+      nextPeriod.value = { ...latest, sourceResearchJobId: sourceJobId }
       reportMessage.value = 'Search, walk-forward, incumbent comparison and holdout checks are complete. A separate latest-window setup is ready to inspect in Backtest; it has no subsequent validation yet.'
       autoWorkflowStage.value = 'Complete'
     }
     cacheAutoComparison()
   } catch (error) {
+    if (!current()) return
     const partial = autoFamilies.value.some((family) => family.status === 'completed')
     reportLabel.value = partial ? 'Follow-up incomplete' : 'Failed'
     autoWorkflowStage.value = partial ? 'Needs review' : 'Failed'
     reportMessage.value = `${partial ? 'The completed method reports remain available. ' : ''}${error instanceof Error ? error.message : 'Automatic research failed.'}`
     cacheAutoComparison()
   } finally {
-    isRunning.value = false
+    if (current()) isRunning.value = false
   }
 }
 
@@ -1021,6 +1167,10 @@ const prepareRun = async () => {
     reportMessage.value = `${number(candidateCount.value)} combinations exceed the job safety limit of ${number(setup.maxCandidates)}.`
     return
   }
+  const current = beginRequest()
+  originalComparison.value = null
+  archiveNotice.value = ''
+  verifiedMonte.value = null
   isRunning.value = true
   autoFamilies.value = []
   selectedAutoMethod.value = null
@@ -1039,10 +1189,12 @@ const prepareRun = async () => {
       throw new Error('The local Rust research service is unavailable on port 8787. From frontend, start it with npm run dev:research (or start both services with npm run dev), then retry.')
     })
     const endTime = setup.endBefore ? Date.parse(`${setup.endBefore}Z`) : undefined
+    if (!current()) return
     const [klines, filters] = await Promise.all([
       fetchBinanceKlines(setup.symbol, setup.timeframe, setup.dataset, endTime),
       fetchSymbolFilters(setup.symbol),
     ])
+    if (!current()) return
     const parameterGrid = {
       base:
         setup.strategy === 'EMA / VWAP'
@@ -1074,22 +1226,18 @@ const prepareRun = async () => {
       },
       dataset: { symbol: setup.symbol, timeframe: setup.timeframe, endBeforeUtc: setup.endBefore || null, requestedBars: setup.dataset },
     })
-    activeJob.value = job
-    reportLabel.value = 'Running'
-    await waitForResearchJob(job.id, (progress) => {
-      activeJob.value = progress
-      reportMessage.value = progress.message
-    })
-    const envelope = await getResearchReport<ResearchEnvelope>(job.id)
+    const envelope = await receiveJob(job, current, progress => { reportMessage.value = progress.message })
+    if (!envelope) return
     activeReport.value = envelope
     applyReport(envelope, 'Native Rust report')
     cacheResearchReport(envelope)
     reportMessage.value = `Completed and saved as ${job.id}.`
   } catch (error) {
+    if (!current()) return
     reportLabel.value = 'Failed'
     reportMessage.value = error instanceof Error ? error.message : 'Optimization failed.'
   } finally {
-    isRunning.value = false
+    if (current()) isRunning.value = false
   }
 }
 
@@ -1100,15 +1248,20 @@ const exportReport = () => {
 
 const openMonteCarlo = () => {
   cacheSelectedCandidate()
+  if (autoMonte.value && selectedRank.value === 0 && selectedAutoMethod.value === autoHoldout.value?.method && verifiedMonte.value) {
+    sessionStorage.setItem('monte-carlo-report', JSON.stringify(verifiedMonte.value))
+  }
   void router.push('/monte-carlo')
 }
 
-onMounted(() => {
+onMounted(async () => {
+  const current = beginRequest()
   const autoCached = sessionStorage.getItem('auto-research-comparison')
   if (autoCached) {
     try {
-      if (restoreAutoComparison(JSON.parse(autoCached))) return
+      if (await restoreAutoComparison(JSON.parse(autoCached), current) || !current()) return
     } catch {
+      if (!current()) return
       sessionStorage.removeItem('auto-research-comparison')
     }
   }
@@ -1126,6 +1279,8 @@ onMounted(() => {
 onActivated(() => {
   const handoff = consumeResearchHandoff()
   if (!handoff) return
+  beginRequest()
+  isRunning.value = false
   researchMode.value = 'automatic'
   autoFamilies.value = []
   autoHoldout.value = null
@@ -1470,8 +1625,10 @@ onActivated(() => {
           </div>
           <div v-else class="research-card-body research-axis-intro">Run automatic comparison to see walk-forward evidence for all four methods.</div>
           <div v-if="rankedAutoFamilies.length" class="research-card-body">
-            <div v-if="recommendedAutoFamily" class="research-inline-notice">Provisional leader: {{ autoMethodLabel(recommendedAutoFamily.method) }}. It passed the OOS evidence checks. Select a row to inspect its research-period candidates and validation windows.</div>
-            <div v-else class="research-inline-notice">No method passed every OOS evidence check. The rows are still available for inspection; none is recommended.</div>
+            <div v-if="archiveNotice" class="research-inline-notice">{{ archiveNotice }}</div>
+            <div v-if="historicalComparison" class="research-inline-notice">Historical report. Export comparison preserves the original follow-up results.</div>
+            <div v-else-if="recommendedAutoFamily" class="research-inline-notice">Walk-forward challenger: {{ autoMethodLabel(recommendedAutoFamily.method) }}. It passed the OOS checks and beat the existing setup on compounded P&amp;L and in a majority of matching windows.</div>
+            <div v-else class="research-inline-notice">A challenger needs an OOS pass, higher compounded P&amp;L than the existing setup and wins in over half of the matching windows.</div>
             <p v-if="selectedAutoMethod" class="research-axis-intro">{{ autoFamilies.find((family) => family.method === selectedAutoMethod)?.evidence?.reason }}</p>
             <div v-if="autoHoldout" class="research-inline-notice">
               Untouched final period · {{ autoMethodLabel(autoHoldout.method) }}: {{ autoHoldout.trades }} trades, {{ autoHoldout.pnl >= 0 ? '+' : '' }}{{ number(autoHoldout.pnl) }} USDT, {{ number(autoHoldout.drawdown, 1) }}% max DD. This result did not choose the method.
@@ -1494,9 +1651,10 @@ onActivated(() => {
             </div>
             <div v-if="autoMonte" class="research-inline-notice">
               Automatic Monte Carlo · {{ autoMonte.sourceTrades }} walk-forward trades: 5th percentile {{ autoMonte.p05 >= 0 ? '+' : '' }}{{ number(autoMonte.p05) }} USDT, simulated loss share {{ number(autoMonte.lossProbability * 100, 1) }}%, 95th-percentile drawdown {{ number(autoMonte.p95Drawdown, 1) }}%.
-              <button class="research-secondary" type="button" @click="openMonteCarlo">View Monte Carlo</button>
+              <button v-if="recommendedAutoFamily" class="research-secondary" type="button" @click="showAutoFamily(recommendedAutoFamily.method); openMonteCarlo()">View Monte Carlo</button>
             </div>
             <button class="research-secondary" type="button" @click="exportAutoComparison">Export comparison</button>
+            <button v-if="originalComparison && !historicalComparison" class="research-secondary" type="button" @click="exportOriginal">Export original</button>
           </div>
           <div v-if="autoFamilies.some((family) => family.status === 'failed')" class="research-card-body">
             <p v-for="family in autoFamilies.filter((row) => row.status === 'failed')" :key="family.method" class="research-axis-intro metric-negative">{{ autoMethodLabel(family.method) }} failed: {{ family.error }}</p>
@@ -1678,7 +1836,7 @@ onActivated(() => {
               accept="application/json,.json"
               @change="importReport"
             />
-            <button class="research-secondary" type="button" @click="openReportPicker">
+            <button class="research-secondary" type="button" :disabled="isRunning" @click="openReportPicker">
               Import report
             </button>
             <button class="research-secondary" type="button" :disabled="!activeReport" @click="exportReport">

@@ -79,3 +79,10 @@ export const unwrapResearchReport = <T>(value: unknown): T => {
   }
   return value as T
 }
+
+export const verifyHoldout = <T>(request: unknown) =>
+  jsonRequest<T>('/research-api/monte-carlo/verify-holdout', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })

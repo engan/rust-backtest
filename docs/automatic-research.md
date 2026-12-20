@@ -40,10 +40,15 @@ Rust build can take a few minutes; subsequent starts reuse that build.
    Both combined bar-close drawdown and worst individual intrabar drawdown
    must meet the risk limit. Overlapping manual windows have no combined DD.
    A manually tuned setup is a retrospective benchmark.
-5. Calibrate the selected method on the last training-length slice **before** the
-   holdout. Evaluate it and the existing setup on the same holdout. Keep the verdict
-   visible even if a subsequent Monte Carlo simulation looks favorable.
-   Both setups use the earlier research bars for indicator history.
+5. Read the OOS-qualified methods in diagnostic ranking order. Select the first
+   with a complete walk-forward comparison that beats the existing setup on
+   **both** compounded OOS P&L and strictly more than half of the matched windows.
+   A profitable window counts as a win only if it also beats the existing setup
+   there. If no method qualifies as challenger, the run ends before holdout or
+   automatic Monte Carlo. Otherwise, lock the method and the parameters calibrated
+   on its last pre-holdout training slice. Test that setup and the existing setup
+   once on the reserved period, using earlier bars for indicator history. A failed
+   holdout ends the replacement case. No runner-up gets a second test on it.
 6. If source samples are large enough, run Monte Carlo on walk-forward closed trades
    (primary) and the selected candidate's research-period trades (supplementary).
 7. Finally refit the chosen method on the newest training-length slice, including the
@@ -90,6 +95,26 @@ Repeat with new closed candles at the selected step interval to assess changing
 market conditions. There is no background trading or scheduled recalibration.
 Export the comparison to retain the methods, calibration dates, benchmark, holdout,
 Monte Carlo references and separate next-period calibration.
+Each follow-up in a new comparison records the challenger's research job ID.
+
+## Reopening saved results
+
+Optimize and Monte Carlo ask the local Rust service to check the archived jobs
+again on import and reload. Keep the original job folders together. An imported
+comparison retains its original contents. **Export original** downloads the
+imported data when a separate checked view is available. Historical comparisons
+can still be exported, including those created before the current v3 format.
+
+A matching final period, its benchmark, the simulation and the latest calibration
+have separate checks. Missing simulation evidence leaves a valid final result
+visible, but cannot support a positive replacement decision. If the service or
+the original records are unavailable, inspect the historical report or reconnect
+and reload. Verification never schedules another holdout or another search.
+
+**View Monte Carlo** in the automatic summary opens the exact stress job for
+the selected challenger, even after you inspected a different row. **Run Monte
+Carlo** on an individual candidate starts a separate experiment. A new
+calibration has no later validation and cannot inherit the tested setup's result.
 
 ## Comparing a Backtest with TradingView
 
